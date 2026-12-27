@@ -174,6 +174,9 @@ else
             warn "could not fetch SHA256SUMS.txt; skipping checksum verification"
         fi
     fi
+    if [[ "$target" != windows-* ]]; then
+        chmod 755 "$downloaded"
+    fi
     source_binary="$downloaded"
 fi
 
