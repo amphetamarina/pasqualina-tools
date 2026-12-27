@@ -83,7 +83,6 @@ detect_target() {
     local os arch
     case "$(uname -s)" in
         Linux*) os="linux" ;;
-        Darwin*) os="macos" ;;
         MINGW*|MSYS*|CYGWIN*) os="windows" ;;
         *) die "unsupported operating system: $(uname -s)" ;;
     esac
@@ -92,9 +91,6 @@ detect_target() {
         arm64|aarch64) arch="arm64" ;;
         *) die "unsupported CPU architecture: $(uname -m)" ;;
     esac
-    if [[ "$os" == "macos" && "$arch" == "x86_64" ]]; then
-        die "macOS x86_64 binaries are not published; use Apple Silicon or build from source"
-    fi
     if [[ "$os" == "windows" && "$arch" != "x86_64" ]]; then
         die "Windows arm64 binaries are not published yet"
     fi

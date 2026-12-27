@@ -87,36 +87,6 @@ jobs:
           path: dist/pasqualina-tools-linux-arm64
           if-no-files-found: error
 
-  build-macos-arm64:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - name: Install Blood
-        run: |
-          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
-          sh /tmp/blood-install.sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - name: Check and test
-        run: |
-          blood --version
-          clang --version | head -1
-          blood pkg fetch
-          blood check
-          blood test
-      - name: Build binary
-        run: |
-          mkdir -p dist
-          blood build pasqualina_tools.main -o dist/pasqualina-tools-macos-arm64 --release
-          chmod +x dist/pasqualina-tools-macos-arm64
-          dist/pasqualina-tools-macos-arm64 --version
-      - uses: actions/upload-artifact@v4
-        with:
-          name: pasqualina-tools-macos-arm64
-          path: dist/pasqualina-tools-macos-arm64
-          if-no-files-found: error
-
   build-windows-x64:
     runs-on: windows-2025
     defaults:
@@ -226,7 +196,6 @@ jobs:
     needs:
       - build-linux-x64
       - build-linux-arm64
-      - build-macos-arm64
       - build-windows-x64
     runs-on: ubuntu-24.04
     permissions:

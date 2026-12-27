@@ -16,7 +16,7 @@ Install the release binary with the installer:
 curl -fsSL https://raw.githubusercontent.com/amphetamarina/pasqualina-tools/main/install.sh | bash
 ```
 
-The installer downloads the binary for Linux x86-64, Linux arm64, macOS arm64, or Windows x86-64 through Git Bash. It installs `pasqualina-tools` into `~/.pasqualina/bin` and adds that directory to your shell configuration. It doesn't download the model.
+The installer downloads the binary for Linux x86-64, Linux arm64, or Windows x86-64 through Git Bash. It installs `pasqualina-tools` into `~/.pasqualina/bin` and adds that directory to your shell configuration. It doesn't download the model.
 
 Options:
 
@@ -41,7 +41,7 @@ Windows users can download `pasqualina-tools-windows-x86_64.exe` from the [relea
 
 The first command that loads the model downloads the 787 MB `pasqualina-1.1-q5_k_m.gguf` file from Hugging Face into the user data directory:
 
-- Linux and macOS: `~/.local/share/pasqualina/models/pasqualina-1.1-q5_k_m.gguf`
+- Linux: `~/.local/share/pasqualina/models/pasqualina-1.1-q5_k_m.gguf`
 - Windows: `%LOCALAPPDATA%\pasqualina\models\pasqualina-1.1-q5_k_m.gguf`
 
 The binary requires `curl` for the one-time download. Later runs use the local file and don't check for updates.
@@ -131,7 +131,7 @@ On Windows, install Blood with its PowerShell installer and build from a Visual 
 
 ## Releases
 
-The `Release` GitHub Actions workflow builds binaries for Linux x86-64, Linux arm64, macOS arm64, and Windows x86-64. Pushing a tag such as `v0.1.0` publishes the binaries and `SHA256SUMS.txt` to a GitHub Release. The installer uses those release assets.
+The `Release` GitHub Actions workflow builds binaries for Linux x86-64, Linux arm64, and Windows x86-64. Pushing a tag such as `v0.1.0` publishes the binaries and `SHA256SUMS.txt` to a GitHub Release. The installer uses those release assets.
 
 ## Project layout
 
