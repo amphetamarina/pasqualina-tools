@@ -1,0 +1,81 @@
+namespace pasqualina_tools
+
+test "guard trims and restores protected spans" {
+    let g = prepare_guard("Email me at a@b.com or visit https://x.test and `code` @here.")
+    assert g.model_input.contains("<MASK_0>")
+    assert g.model_input.contains("<MASK_1>")
+    assert g.model_input.contains("<MASK_2>")
+    assert g.model_input.contains("<MASK_3>")
+    let out = finish_guard(g, "Email me at <MASK_0> or visit <MASK_1> and <MASK_2> <MASK_3>.")
+    assert out == "Email me at a@b.com or visit https://x.test and `code` @here."
+}
+
+test "guard lowercases and restores all caps" {
+    let g = prepare_guard("THIS IS A TEST.")
+    assert g.model_input == "this is a test."
+    assert finish_guard(g, "this is a test.") == "THIS IS A TEST."
+}
+
+test "guard handles mixed caps sentences" {
+    let g = prepare_guard("Clean sentence. THIS IS LOUD.")
+    assert g.model_input == "Clean sentence. this is loud."
+    let out = finish_guard(g, "Clean sentence. this is loud.")
+    assert out == "Clean sentence. THIS IS LOUD."
+}
+
+test "guard strips a leading role label" {
+    let g = prepare_guard("Hello there.")
+    assert finish_guard(g, "assistant: Hello there.") == "Hello there."
+}
+
+test "guard rejects digit changes" {
+    let g = prepare_guard("Version 2 is ready.")
+    assert finish_guard(g, "Version 3 is ready.") == "Version 2 is ready."
+}
+
+test "guard keeps digit multiset changes accepted" {
+    let g = prepare_guard("Version 2 is ready.")
+    assert finish_guard(g, "Version 2 is ready.") == "Version 2 is ready."
+}
+
+test "majority voting keeps a supported edit" {
+    let src = "I intend to deliver the report until Friday."
+    let candidates: Vec<str> = [
+        "I intend to deliver the report by Friday.",
+        "I intend to deliver the report by Friday.",
+        "I intend to deliver the report by Friday.",
+        "I intend to deliver the report until Friday.",
+        "I intend to deliver the report until Friday.",
+    ]
+    assert majority_vote_edits(src, candidates, 3) == "I intend to deliver the report by Friday."
+}
+
+test "majority voting drops an unsupported edit" {
+    let src = "The team already reviewed the staging build."
+    let candidates: Vec<str> = [
+        "The team already reviewed the staging build.",
+        "The team already reviewed the staging build.",
+        "The team already reviewed the staging build.",
+        "The team already checked the staging build.",
+        "The team already checked the staging build.",
+    ]
+    assert majority_vote_edits(src, candidates, 3) == src
+}
+
+test "majority voting merges independent edits" {
+    let src = "a b c d e"
+    let candidates: Vec<str> = [
+        "a B c d e",
+        "a B c d e",
+        "a B c D e",
+        "a B c D e",
+        "a b c D e",
+    ]
+    assert majority_vote_edits(src, candidates, 3) == "a B c D e"
+}
+
+test "default majority threshold is strict majority" {
+    let src = "one two three"
+    let candidates: Vec<str> = ["one TWO three", "one TWO three", "one two three", "one two three", "one two three"]
+    assert majority_vote_edits(src, candidates, 0) == src
+}

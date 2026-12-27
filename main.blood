@@ -2,6 +2,76 @@ namespace pasqualina_tools
 
 pub const DEFAULT_MODEL_PATH: str = "/home/marina/.local/share/pasqualina/models/pasqualina-1.1-q5_k_m.gguf"
 
+pub const SYSTEM_PROMPT: str = "Edit the text for natural American English grammar and idiom using the fewest possible changes. If no changes are needed, output the text verbatim."
+
+pub fn argmax(logits: [f32]) -> u64 {
+    let best_i: u64 = 0
+    let best_v = logits[0]
+    let i: u64 = 1
+    while i < logits.len() {
+        if logits[i] > best_v {
+            best_v = logits[i]
+            best_i = i
+        }
+        i += 1
+    }
+    best_i
+}
+
+pub fn build_prompt(text: str) -> str {
+    let p = std.text.with_capacity(SYSTEM_PROMPT.len() + text.len() + 32)
+    p.push("system: ")
+    p.push(SYSTEM_PROMPT)
+    p.push("\nuser: ")
+    p.push(text)
+    p.push("\n")
+    p
+}
+
+pub struct EditOptions {
+    pub model_path: str = DEFAULT_MODEL_PATH
+    pub max_tokens: u64 = 384
+    pub temperature: f32 = 0.0
+    pub pld: bool = true
+    pub lookahead: u64 = 10
+    pub ngram: u64 = 3
+    pub majority: u64 = 0
+    pub seed: u64 = 1
+    pub guards: bool = true
+    pub json: bool = false
+    pub stats: bool = false
+    pub help: bool = false
+}
+
+pub struct EditResult {
+    pub output: str
+    pub stats: GenStats
+    pub elapsed_ms: u64
+    pub candidates: u64
+}
+
+fn parse_u64_arg(s: str, flag: str) -> u64 fails { ToolError } {
+    let v = std.num.parse_u64(s) catch {
+        _ => {
+            let msg = "invalid number for "
+            msg.push(flag)
+            fail ToolError.new(move msg)
+        },
+    }
+    v
+}
+
+fn parse_f32_arg(s: str, flag: str) -> f32 fails { ToolError } {
+    let v = std.num.parse_f64(s) catch {
+        _ => {
+            let msg = "invalid number for "
+            msg.push(flag)
+            fail ToolError.new(move msg)
+        },
+    }
+    v.to_f32()
+}
+
 fn join_args(args: Vec<str>, from: u64) -> str {
     let out = ""
     let i = from
@@ -15,7 +85,266 @@ fn join_args(args: Vec<str>, from: u64) -> str {
     out
 }
 
-fn run_info(model: Model, mut out: std.bytes.Bytes) {
+fn dequote_guarded(g: Guarded, raw: str) -> str {
+    finish_guard(g, raw)
+}
+
+fn trimmed_owned(s: str) -> str {
+    let out = ""
+    out.push(s.trim())
+    out
+}
+
+fn add_stats(mut total: GenStats, s: GenStats) {
+    total.prompt_tokens += s.prompt_tokens
+    total.generated += s.generated
+    total.forward_tokens += s.forward_tokens
+    total.draft_attempts += s.draft_attempts
+    total.draft_tokens += s.draft_tokens
+    total.accepted_drafts += s.accepted_drafts
+    total.pld_hits += s.pld_hits
+}
+
+fn run_one_edit(model: Model, text: str, opts: EditOptions) -> EditResult needs { std.tasks.Tasks } fails { ToolError } {
+    let start = std.perf.now_ns()
+    let guards = opts.guards
+    let g = prepare_guard(text)
+    let model_input = if guards { g.model_input.clone() } else { trimmed_owned(text) }
+    let prompt = build_prompt(model_input)
+    let ids = model.tokenizer.encode(prompt)
+    if ids.len() + 2 > model.context_length {
+        fail ToolError.new("input exceeds the model context window")
+    }
+    let budget = if opts.max_tokens < model.context_length - ids.len() - 1 {
+        opts.max_tokens
+    } else {
+        model.context_length - ids.len() - 1
+    }
+    if budget == 0 {
+        fail ToolError.new("no token budget left for output")
+    }
+    let base_src = if guards { g.src.clone() } else { trimmed_owned(text) }
+    let output = ""
+    let total = GenStats {
+        prompt_tokens: 0,
+        generated: 0,
+        forward_tokens: 0,
+        draft_attempts: 0,
+        draft_tokens: 0,
+        accepted_drafts: 0,
+        pld_hits: 0,
+    }
+    let candidates_count = opts.majority
+    if opts.majority <= 1 {
+        let cfg = GenConfig {
+            max_tokens: budget,
+            temperature: opts.temperature,
+            pld: opts.pld && opts.temperature <= 0.0,
+            lookahead: opts.lookahead,
+            ngram: opts.ngram,
+            seed: opts.seed,
+        }
+        let res = generate_edit(model, ids, cfg)
+        add_stats(mut total, res.stats)
+        output = if guards { dequote_guarded(g, res.text) } else { trimmed_owned(res.text) }
+    } else {
+        let candidates = Vec.with_capacity(opts.majority)
+        let temp = if opts.temperature > 0.0 { opts.temperature } else { 0.35 }
+        let ci: u64 = 0
+        while ci < opts.majority {
+            let cfg = GenConfig {
+                max_tokens: budget,
+                temperature: temp,
+                pld: false,
+                lookahead: opts.lookahead,
+                ngram: opts.ngram,
+                seed: opts.seed.wrapping_add(ci.wrapping_mul(104729) + 1),
+            }
+            let res = generate_edit(model, ids, cfg)
+            add_stats(mut total, res.stats)
+            let cand = if guards { dequote_guarded(g, res.text) } else { trimmed_owned(res.text) }
+            candidates.push(cand)
+            ci += 1
+        }
+        output = majority_vote_edits(base_src, candidates, 0)
+        candidates_count = opts.majority
+    }
+    let elapsed_ms = (std.perf.now_ns() - start) / 1_000_000
+    EditResult { output, stats: total, elapsed_ms, candidates: candidates_count }
+}
+
+fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let d: [u8] = s
+    let hex = "0123456789abcdef"
+    for i in 0..d.len() {
+        let b = d[i]
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 32 {
+            out.push_str("\\u00")
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+fn run_edit_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, ToolError, std.Malformed } {
+    let opts = EditOptions {
+        model_path: DEFAULT_MODEL_PATH,
+        max_tokens: 384,
+        temperature: 0.0,
+        pld: true,
+        lookahead: 10,
+        ngram: 3,
+        majority: 0,
+        seed: 1,
+        guards: true,
+        json: false,
+        stats: false,
+        help: false,
+    }
+    let text = ""
+    let have_text = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            opts.help = true
+        } else if a == "--model" {
+            if i + 1 >= args.len() { fail ToolError.new("--model needs a path") }
+            opts.model_path = args[i + 1].clone()
+            i += 1
+        } else if a == "--max-tokens" {
+            if i + 1 >= args.len() { fail ToolError.new("--max-tokens needs a number") }
+            opts.max_tokens = parse_u64_arg(args[i + 1], "--max-tokens")?
+            i += 1
+        } else if a == "--temperature" {
+            if i + 1 >= args.len() { fail ToolError.new("--temperature needs a number") }
+            opts.temperature = parse_f32_arg(args[i + 1], "--temperature")?
+            i += 1
+        } else if a == "--lookahead" {
+            if i + 1 >= args.len() { fail ToolError.new("--lookahead needs a number") }
+            opts.lookahead = parse_u64_arg(args[i + 1], "--lookahead")?
+            i += 1
+        } else if a == "--ngram" {
+            if i + 1 >= args.len() { fail ToolError.new("--ngram needs a number") }
+            opts.ngram = parse_u64_arg(args[i + 1], "--ngram")?
+            i += 1
+        } else if a == "--majority" {
+            if i + 1 >= args.len() { fail ToolError.new("--majority needs a number") }
+            opts.majority = parse_u64_arg(args[i + 1], "--majority")?
+            i += 1
+        } else if a == "--seed" {
+            if i + 1 >= args.len() { fail ToolError.new("--seed needs a number") }
+            opts.seed = parse_u64_arg(args[i + 1], "--seed")?
+            i += 1
+        } else if a == "--pld" {
+            opts.pld = true
+        } else if a == "--no-pld" {
+            opts.pld = false
+        } else if a == "--document" {
+            opts.majority = 5
+        } else if a == "--guards" {
+            opts.guards = true
+        } else if a == "--no-guards" {
+            opts.guards = false
+        } else if a == "--json" {
+            opts.json = true
+        } else if a == "--stats" {
+            opts.stats = true
+        } else if a.starts_with("--") {
+            fail ToolError.new("unknown option")
+        } else {
+            if have_text {
+                text.push(" ")
+            }
+            text.push(a)
+            have_text = true
+        }
+        i += 1
+    }
+    if opts.help {
+        let usage = "usage: pasqualina_tools edit [OPTIONS] [TEXT...]\n"
+        usage.push("reads TEXT arguments, or standard input when there are no text arguments\n")
+        std.sys.Stdio.write_out(usage)?
+        return 0
+    }
+    let input_text = if have_text {
+        text
+    } else {
+        let raw = std.sys.Stdio.read_all_bytes(4_000_000)?
+        raw.to_str()?
+    }
+    let model = Model.load(opts.model_path)?
+    let result = run_one_edit(model, input_text, opts)?
+    if opts.json {
+        out.push_str("{\"input\":\"")
+        out.push_str(json_escape(input_text.trim()))
+        out.push_str("\",\"output\":\"")
+        out.push_str(json_escape(result.output))
+        out.push_str("\",\"model\":\"")
+        out.push_str(json_escape(opts.model_path))
+        out.push_str("\",\"candidates\":")
+        out.push_u64(result.candidates)
+        out.push_str(",\"elapsed_ms\":")
+        out.push_u64(result.elapsed_ms)
+        out.push_str(",\"prompt_tokens\":")
+        out.push_u64(result.stats.prompt_tokens)
+        out.push_str(",\"generated_tokens\":")
+        out.push_u64(result.stats.generated)
+        out.push_str(",\"forward_tokens\":")
+        out.push_u64(result.stats.forward_tokens)
+        out.push_str(",\"draft_attempts\":")
+        out.push_u64(result.stats.draft_attempts)
+        out.push_str(",\"draft_tokens\":")
+        out.push_u64(result.stats.draft_tokens)
+        out.push_str(",\"accepted_drafts\":")
+        out.push_u64(result.stats.accepted_drafts)
+        out.push_str(",\"pld_hits\":")
+        out.push_u64(result.stats.pld_hits)
+        out.push_str("}\n")
+    } else {
+        out.push_str(result.output)
+        out.push_byte('\n')
+    }
+    if opts.stats {
+        let msg = "stats prompt="
+        msg.push_u64(result.stats.prompt_tokens)
+        msg.push(" generated=")
+        msg.push_u64(result.stats.generated)
+        msg.push(" forward=")
+        msg.push_u64(result.stats.forward_tokens)
+        msg.push(" draft_attempts=")
+        msg.push_u64(result.stats.draft_attempts)
+        msg.push(" draft_tokens=")
+        msg.push_u64(result.stats.draft_tokens)
+        msg.push(" accepted_drafts=")
+        msg.push_u64(result.stats.accepted_drafts)
+        msg.push(" pld_hits=")
+        msg.push_u64(result.stats.pld_hits)
+        msg.push(" elapsed_ms=")
+        msg.push_u64(result.elapsed_ms)
+        std.sys.Stdio.eprintln(msg)
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+fn run_info_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, ToolError, std.Malformed } {
+    let path = if args.len() >= 2 { args[1] } else { DEFAULT_MODEL_PATH }
+    let model = Model.load(path)?
     out.push_str("model: ")
     out.push_str(model.path)
     out.push_byte('\n')
@@ -42,9 +371,14 @@ fn run_info(model: Model, mut out: std.bytes.Bytes) {
     out.push_str("\nmerges: ")
     out.push_u64(model.tokenizer.n_merges)
     out.push_str("\n")
+    std.sys.Stdio.write_out(out)?
+    0
 }
 
-fn run_tokenize(model: Model, text: str, mut out: std.bytes.Bytes) {
+fn run_tokenize_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, ToolError, std.Malformed } {
+    let start: u64 = if args.len() >= 2 && args[1].ends_with(".gguf") { 2 } else { 1 }
+    let model = if start == 2 { Model.load(args[1])? } else { Model.load(DEFAULT_MODEL_PATH)? }
+    let text = join_args(args, start)
     let ids = model.tokenizer.encode(text)
     out.push_byte('[')
     for i in 0..ids.len() {
@@ -54,39 +388,35 @@ fn run_tokenize(model: Model, text: str, mut out: std.bytes.Bytes) {
         out.push_u64(ids[i])
     }
     out.push_str("]\n")
-}
-
-fn run_args() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, ToolError, std.Malformed } {
-    let args = std.os.args()
-    let out = std.bytes.Bytes.new()
-    if args.len() < 1 || (args[0] != "info" && args[0] != "tokenize") {
-        std.sys.Stdio.write_out("usage: pasqualina_tools info|tokenize [MODEL] [TEXT]\n")?
-        return 2
-    }
-    let cmd = args[0]
-    if cmd == "info" {
-        let path = if args.len() >= 2 { args[1] } else { DEFAULT_MODEL_PATH }
-        let model = Model.load(path)?
-        run_info(model, mut out)
-    } else {
-        let start: u64 = if args.len() >= 2 && args[1].ends_with(".gguf") { 2 } else { 1 }
-        if start == 2 {
-            let model = Model.load(args[1])?
-            let text = join_args(args, start)
-            run_tokenize(model, text, mut out)
-        } else {
-            let model = Model.load(DEFAULT_MODEL_PATH)?
-            let text = join_args(args, start)
-            run_tokenize(model, text, mut out)
-        }
-    }
     std.sys.Stdio.write_out(out)?
     0
 }
 
+fn run_args() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, ToolError, std.Malformed } {
+    let args = std.os.args()
+    let out = std.bytes.Bytes.new()
+    if args.len() < 1 {
+        std.sys.Stdio.write_out("usage: pasqualina_tools edit|info|tokenize [OPTIONS]\n")?
+        return 2
+    }
+    let cmd = args[0]
+    if cmd == "edit" {
+        return run_edit_command(args, mut out)?
+    } else if cmd == "info" {
+        return run_info_command(args, mut out)?
+    } else if cmd == "tokenize" {
+        return run_tokenize_command(args, mut out)?
+    } else {
+        std.sys.Stdio.write_out("usage: pasqualina_tools edit|info|tokenize [OPTIONS]\n")?
+        return 2
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     try {
-        run_args()?
+        provide { std.tasks.PoolTasks } {
+            run_args()?
+        }
     } catch {
         ToolError { message } => {
             std.sys.Stdio.eprintln("error: $message")

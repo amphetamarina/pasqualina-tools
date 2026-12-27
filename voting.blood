@@ -1,0 +1,276 @@
+namespace pasqualina_tools
+
+pub struct EditOp {
+    pub i1: u64
+    pub i2: u64
+    pub rep: Vec<str>
+}
+
+pub struct Vote {
+    pub op: EditOp
+    pub count: u64
+}
+
+fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+fn split_ws_preserve(text: str) -> Vec<str> {
+    let out = Vec.new()
+    let d: [u8] = text
+    let i: u64 = 0
+    while i < d.len() {
+        let start = i
+        if is_ws_byte(d[i]) {
+            while i < d.len() && is_ws_byte(d[i]) {
+                i += 1
+            }
+        } else {
+            while i < d.len() && !is_ws_byte(d[i]) {
+                i += 1
+            }
+        }
+        let piece = ""
+        piece.push(text[start..i])
+        out.push(piece)
+    }
+    out
+}
+
+fn tokens_equal(a: str, b: str) -> bool {
+    a == b
+}
+
+fn op_equal(a: EditOp, b: EditOp) -> bool {
+    if a.i1 != b.i1 || a.i2 != b.i2 || a.rep.len() != b.rep.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.rep.len() {
+        if !tokens_equal(a.rep[i], b.rep[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn rep_slice(tokens: Vec<str>, from: u64, to: u64) -> Vec<str> {
+    let out = Vec.new()
+    let i = from
+    while i < to {
+        out.push(tokens[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn extract_ops(src: Vec<str>, hyp: Vec<str>) -> Vec<EditOp> {
+    let out = Vec.new()
+    let m = src.len()
+    let n = hyp.len()
+    let width = n + 1
+    let dp: Vec<u64> = Vec.filled((m + 1) * width, 0)
+    let i: u64 = 1
+    while i <= m {
+        let j: u64 = 1
+        while j <= n {
+            if src[i - 1] == hyp[j - 1] {
+                dp[i * width + j] = dp[(i - 1) * width + j - 1] + 1
+            } else {
+                let up = dp[(i - 1) * width + j]
+                let left = dp[i * width + j - 1]
+                dp[i * width + j] = if up >= left { up } else { left }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    // Backtrack to matching pairs in increasing order.
+    let mi = Vec.new()
+    let mj = Vec.new()
+    let bi = m
+    let bj = n
+    while bi > 0 && bj > 0 {
+        if src[bi - 1] == hyp[bj - 1] {
+            mi.push(bi - 1)
+            mj.push(bj - 1)
+            bi -= 1
+            bj -= 1
+        } else if dp[(bi - 1) * width + bj] >= dp[bi * width + bj - 1] {
+            bi -= 1
+        } else {
+            bj -= 1
+        }
+    }
+    mi.reverse()
+    mj.reverse()
+    let prev_i: u64 = 0
+    let prev_j: u64 = 0
+    let k: u64 = 0
+    while k < mi.len() {
+        let ai = mi[k]
+        let aj = mj[k]
+        if ai > prev_i || aj > prev_j {
+            out.push(EditOp { i1: prev_i, i2: ai, rep: rep_slice(hyp, prev_j, aj) })
+        }
+        prev_i = ai + 1
+        prev_j = aj + 1
+        k += 1
+    }
+    if prev_i < m || prev_j < n {
+        out.push(EditOp { i1: prev_i, i2: m, rep: rep_slice(hyp, prev_j, n) })
+    }
+    out
+}
+
+fn add_vote(mut votes: Vec<Vote>, op: EditOp) {
+    let i: u64 = 0
+    while i < votes.len() {
+        if op_equal(votes[i].op, op) {
+            votes[i].count += 1
+            return
+        }
+        i += 1
+    }
+    votes.push(Vote { op: op.clone(), count: 1 })
+}
+
+fn choose_non_overlapping(move qualifying: Vec<Vote>) -> Vec<EditOp> {
+    let chosen = Vec.new()
+    for v in move qualifying {
+        let op = v.op
+        let overlaps_existing = false
+        for c in chosen {
+            let c1 = c.i1
+            let c2 = c.i2
+            let overlap = if op.i1 == op.i2 && c1 == c2 {
+                op.i1 == c1
+            } else if op.i1 == op.i2 {
+                c1 <= op.i1 && op.i1 <= c2
+            } else if c1 == c2 {
+                op.i1 <= c1 && c1 <= op.i2
+            } else {
+                !(op.i2 <= c1 || c2 <= op.i1)
+            }
+            if overlap {
+                overlaps_existing = true
+                break
+            }
+        }
+        if !overlaps_existing {
+            chosen.push(op)
+        }
+    }
+    chosen
+}
+
+fn apply_ops(move src_toks: Vec<str>, move chosen: Vec<EditOp>) -> str {
+    let chosen_sorted = chosen
+    chosen_sorted.sort_by { a, b => {
+        let c = a.i1.cmp(b.i1)
+        if c != .Equal { c } else { a.i2.cmp(b.i2) }
+    } }
+    let out_toks = Vec.new()
+    let cursor: u64 = 0
+    for op in chosen_sorted {
+        let k = cursor
+        while k < op.i1 {
+            out_toks.push(src_toks[k].clone())
+            k += 1
+        }
+        for t in op.rep {
+            out_toks.push(t.clone())
+        }
+        cursor = op.i2
+    }
+    let k2 = cursor
+    while k2 < src_toks.len() {
+        out_toks.push(src_toks[k2].clone())
+        k2 += 1
+    }
+    let out = std.text.with_capacity(out_toks.len() * 6)
+    for t in move out_toks {
+        out.push(t)
+    }
+    out
+}
+
+/// Merges candidate edits with edit-level majority voting against `src`.
+pub fn majority_vote_edits(src: str, candidates: Vec<str>, min_votes: u64) -> str {
+    if candidates.len() == 0 {
+        return src.clone()
+    }
+    let k = candidates.len()
+    let threshold = if min_votes == 0 { k / 2 + 1 } else { min_votes }
+
+    // Exact consensus fast path.
+    let best_count: u64 = 0
+    let best_idx: u64 = 0
+    let i: u64 = 0
+    while i < k {
+        let cnt: u64 = 0
+        let j: u64 = 0
+        while j < k {
+            if candidates[i] == candidates[j] {
+                cnt += 1
+            }
+            j += 1
+        }
+        if cnt > best_count {
+            best_count = cnt
+            best_idx = i
+        }
+        i += 1
+    }
+    if best_count >= threshold {
+        return candidates[best_idx].clone()
+    }
+
+    let src_toks = split_ws_preserve(src)
+    let votes = Vec.new()
+    let ci: u64 = 0
+    while ci < k {
+        let cand = candidates[ci]
+        if cand != src {
+            let hyp = split_ws_preserve(cand)
+            let ops = extract_ops(src_toks.clone(), hyp)
+            let seen: Vec<EditOp> = Vec.new()
+            for op in ops {
+                let dupe = false
+                for s in seen {
+                    if op_equal(s, op) {
+                        dupe = true
+                        break
+                    }
+                }
+                if !dupe {
+                    seen.push(op.clone())
+                    add_vote(mut votes, op)
+                }
+            }
+        }
+        ci += 1
+    }
+
+    let qualifying = Vec.new()
+    for v in move votes {
+        if v.count >= threshold {
+            qualifying.push(v)
+        }
+    }
+    if qualifying.len() == 0 {
+        return src.clone()
+    }
+    qualifying.sort_by { a, b => {
+        let c = b.count.cmp(a.count)
+        if c != .Equal { c } else {
+            let c2 = a.op.i1.cmp(b.op.i1)
+            if c2 != .Equal { c2 } else {
+                (a.op.i2 - a.op.i1).cmp(b.op.i2 - b.op.i1)
+            }
+        }
+    } }
+    let chosen = choose_non_overlapping(move qualifying)
+    apply_ops(move src_toks, move chosen)
+}

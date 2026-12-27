@@ -1,0 +1,419 @@
+namespace pasqualina_tools
+
+pub struct Guarded {
+    pub src: str
+    pub model_input: str
+    pub tokens: Vec<str>
+    pub caps_flags: Vec<bool>
+    pub whole_caps: bool
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+fn is_email_local(b: u8) -> bool {
+    is_word_byte(b) || b == '.' || b == '+' || b == '-'
+}
+
+fn is_email_domain(b: u8) -> bool {
+    is_word_byte(b) || b == '-' || b == '.'
+}
+
+fn match_email(d: [u8], pos: u64) -> u64 {
+    let at = pos
+    while at < d.len() && is_email_local(d[at]) {
+        at += 1
+    }
+    if at == pos || at >= d.len() || d[at] != '@' {
+        return 0
+    }
+    let at2 = at + 1
+    let label_start = at2
+    while at2 < d.len() && is_email_domain(d[at2]) {
+        at2 += 1
+    }
+    if at2 == label_start || at2 >= d.len() {
+        return 0
+    }
+    let candidate = d[label_start..at2]
+    let dot = std.bytes.find_byte(candidate, 0, candidate.len(), '.')
+    if dot >= candidate.len() || dot == 0 || dot + 1 >= candidate.len() {
+        return 0
+    }
+    at2 - pos
+}
+
+fn match_url(d: [u8], pos: u64) -> u64 {
+    let rest = d.len() - pos
+    let prefix: u64 = 0
+    if pos + 8 <= d.len() && d[pos..pos + 8] == b"https://" {
+        prefix = 8
+    } else if pos + 7 <= d.len() && d[pos..pos + 7] == b"http://" {
+        prefix = 7
+    } else if pos + 4 <= d.len() && d[pos..pos + 4] == b"www." {
+        prefix = 4
+    }
+    if prefix == 0 || rest <= prefix {
+        return 0
+    }
+    let at = pos + prefix
+    while at < d.len() && !is_ascii_ws(d[at]) {
+        at += 1
+    }
+    at - pos
+}
+
+fn match_handle(d: [u8], pos: u64) -> u64 {
+    if pos >= d.len() || d[pos] != '@' {
+        return 0
+    }
+    let at = pos + 1
+    let end = at
+    while end < d.len() && is_word_byte(d[end]) {
+        end += 1
+    }
+    let _ = at
+    if end == at {
+        return 0
+    }
+    end - pos
+}
+
+fn match_inline_code(d: [u8], pos: u64) -> u64 {
+    if pos >= d.len() || d[pos] != '`' {
+        return 0
+    }
+    let at = pos + 1
+    while at < d.len() && d[at] != '`' && d[at] != '\n' {
+        at += 1
+    }
+    if at < d.len() && d[at] == '`' {
+        return at + 1 - pos
+    }
+    0
+}
+
+fn owned_slice(s: str, from: u64, to: u64) -> str {
+    let out = ""
+    out.push(s[from..to])
+    out
+}
+
+fn mask_tokens(text: str) -> (str, Vec<str>) {
+    let d: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+    let toks = Vec.new()
+    let i: u64 = 0
+    while i < d.len() {
+        let ncode = match_inline_code(d, i)
+        let nurl = if ncode == 0 { match_url(d, i) } else { 0 }
+        let nemail = if ncode == 0 && nurl == 0 { match_email(d, i) } else { 0 }
+        let nhandle = if ncode == 0 && nurl == 0 && nemail == 0 { match_handle(d, i) } else { 0 }
+        let n = if ncode > 0 { ncode } else if nurl > 0 { nurl } else if nemail > 0 { nemail } else { nhandle }
+        if n > 0 {
+            let tok = owned_slice(text, i, i + n)
+            let k = toks.len()
+            toks.push(tok)
+            out.push_str("<MASK_")
+            out.push_u64(k)
+            out.push_str(">")
+            i += n
+        } else {
+            out.push_byte(d[i])
+            i += 1
+        }
+    }
+    (out.into_str_lossy(), toks)
+}
+
+fn unmask_tokens(text: str, tokens: Vec<str>) -> str {
+    let out = text.clone()
+    let k: u64 = 0
+    while k < tokens.len() {
+        let up = "<MASK_"
+        up.push_u64(k)
+        up.push(">")
+        let lo = "<mask_"
+        lo.push_u64(k)
+        lo.push(">")
+        out = out.replace(up, tokens[k])
+        out = out.replace(lo, tokens[k])
+        k += 1
+    }
+    out
+}
+
+fn lower_ascii(text: str) -> str {
+    let d: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..d.len() {
+        let b = d[i]
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.into_str_lossy()
+}
+
+fn upper_ascii(text: str) -> str {
+    let d: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..d.len() {
+        let b = d[i]
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+    }
+    out.into_str_lossy()
+}
+
+fn is_all_caps_span(text: str) -> bool {
+    let d: [u8] = text
+    let letters: u64 = 0
+    let upper: u64 = 0
+    for i in 0..d.len() {
+        let b = d[i]
+        if b >= 'a' && b <= 'z' {
+            letters += 1
+        } else if b >= 'A' && b <= 'Z' {
+            letters += 1
+            upper += 1
+        }
+    }
+    if letters < 4 {
+        return false
+    }
+    upper.to_f32() / letters.to_f32() >= 0.8
+}
+
+fn split_sentence_parts(text: str) -> Vec<str> {
+    let d: [u8] = text
+    let parts = Vec.new()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        let b = d[i]
+        if b == '\n' {
+            if i > start {
+                parts.push(owned_slice(text, start, i))
+            }
+            let j = i
+            while j < d.len() && d[j] == '\n' {
+                j += 1
+            }
+            parts.push(owned_slice(text, i, j))
+            start = j
+            i = j
+        } else if (b == '.' || b == '!' || b == '?') && i + 1 < d.len() && is_ascii_ws(d[i + 1]) {
+            let j = i + 1
+            while j < d.len() && is_ascii_ws(d[j]) && d[j] != '\n' {
+                j += 1
+            }
+            parts.push(owned_slice(text, start, i + 1))
+            if j > i + 1 {
+                parts.push(owned_slice(text, i + 1, j))
+            }
+            start = j
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    if start < d.len() {
+        parts.push(owned_slice(text, start, d.len()))
+    }
+    parts
+}
+
+fn is_ws_only(text: str) -> bool {
+    let d: [u8] = text
+    for i in 0..d.len() {
+        if !is_ascii_ws(d[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn join_parts(parts: Vec<str>) -> str {
+    let out = ""
+    for p in parts {
+        out.push(p)
+    }
+    out
+}
+
+fn normalize_case_paragraph(text: str) -> (str, Vec<bool>, bool) {
+    if is_all_caps_span(text) {
+        return (lower_ascii(text), Vec.new(), true)
+    }
+    let parts = split_sentence_parts(text)
+    if parts.len() <= 1 {
+        let flags: Vec<bool> = Vec.new()
+        return (text.clone(), flags, false)
+    }
+    let out_parts = Vec.new()
+    let flags = Vec.new()
+    for p in move parts {
+        if is_ws_only(p) {
+            out_parts.push(p)
+        } else {
+            let caps = is_all_caps_span(p)
+            flags.push(caps)
+            if caps {
+                out_parts.push(lower_ascii(p))
+            } else {
+                out_parts.push(p)
+            }
+        }
+    }
+    (join_parts(out_parts), flags, false)
+}
+
+fn restore_case_paragraph(text: str, caps_flags: Vec<bool>, whole_caps: bool) -> str {
+    if whole_caps {
+        return upper_ascii(text)
+    }
+    let any_caps = false
+    for f in caps_flags {
+        if f {
+            any_caps = true
+            break
+        }
+    }
+    if !any_caps {
+        return text.clone()
+    }
+    let parts = split_sentence_parts(text)
+    let out_parts = Vec.new()
+    let idx: u64 = 0
+    for p in move parts {
+        if is_ws_only(p) {
+            out_parts.push(p)
+        } else {
+            if idx < caps_flags.len() && caps_flags[idx] {
+                out_parts.push(upper_ascii(p))
+            } else {
+                out_parts.push(p)
+            }
+            idx += 1
+        }
+    }
+    join_parts(out_parts)
+}
+
+fn strip_role(text: str) -> str {
+    let d: [u8] = text
+    let pos: u64 = 0
+    while pos < d.len() && is_ascii_ws(d[pos]) {
+        pos += 1
+    }
+    let labels: [str; 5] = ["assistant", "model", "ai", "edited", "corrected"]
+    for label in labels {
+        let end = pos + label.len()
+        if end < d.len() && d[end] == ':' {
+            let same = true
+            let j: u64 = 0
+            while j < label.len() {
+                let a = d[pos + j]
+                let b = label.byte(j)
+                let al = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+                let bl = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+                if al != bl {
+                    same = false
+                    break
+                }
+                j += 1
+            }
+            if same {
+                let k = end + 1
+                while k < d.len() && is_ascii_ws(d[k]) {
+                    k += 1
+                }
+                return owned_slice(text, k, d.len())
+            }
+        }
+    }
+    text.clone()
+}
+
+fn digit_tokens(text: str) -> Vec<str> {
+    let d: [u8] = text
+    let out = Vec.new()
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] >= '0' && d[i] <= '9' {
+            let start = i
+            i += 1
+            while i < d.len() {
+                if d[i] >= '0' && d[i] <= '9' {
+                    i += 1
+                } else if (d[i] == '.' || d[i] == ',') && i + 1 < d.len() && d[i + 1] >= '0' && d[i + 1] <= '9' {
+                    i += 2
+                } else {
+                    break
+                }
+            }
+            out.push(owned_slice(text, start, i))
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+fn digits_match(a: str, b: str) -> bool {
+    let x = digit_tokens(a)
+    let y = digit_tokens(b)
+    if x.len() != y.len() {
+        return false
+    }
+    x.sort()
+    y.sort()
+    let i: u64 = 0
+    while i < x.len() {
+        if x[i] != y[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Prepares text for editing: masks protected spans and normalizes all-caps sentences.
+pub fn prepare_guard(text: str) -> Guarded {
+    let src = text.trim().clone()
+    if src.is_empty() {
+        return Guarded {
+            src: src.clone(),
+            model_input: src.clone(),
+            tokens: Vec.new(),
+            caps_flags: Vec.new(),
+            whole_caps: false,
+        }
+    }
+    let (masked, tokens) = mask_tokens(src)
+    let (normed, caps_flags, whole_caps) = normalize_case_paragraph(masked)
+    Guarded {
+        src,
+        model_input: normed,
+        tokens,
+        caps_flags,
+        whole_caps,
+    }
+}
+
+/// Post-processes model output with guards from the Pasqualina reference.
+pub fn finish_guard(g: Guarded, output: str) -> str {
+    let out0 = strip_role(output.trim().clone())
+    let out1 = restore_case_paragraph(out0, g.caps_flags.clone(), g.whole_caps)
+    let out2 = unmask_tokens(out1, g.tokens.clone())
+    if out2.is_empty() {
+        return g.src.clone()
+    }
+    if !digits_match(g.src, out2) {
+        return g.src.clone()
+    }
+    out2
+}

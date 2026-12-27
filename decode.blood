@@ -1,0 +1,256 @@
+namespace pasqualina_tools
+
+pub struct GenConfig {
+    pub max_tokens: u64 = 384
+    pub temperature: f32 = 0.0
+    pub pld: bool = true
+    pub lookahead: u64 = 10
+    pub ngram: u64 = 3
+    pub seed: u64 = 1
+}
+
+@derive(Copy, Show)
+pub struct GenStats {
+    pub prompt_tokens: u64 = 0
+    pub generated: u64 = 0
+    pub forward_tokens: u64 = 0
+    pub draft_attempts: u64 = 0
+    pub draft_tokens: u64 = 0
+    pub accepted_drafts: u64 = 0
+    pub pld_hits: u64 = 0
+}
+
+pub struct GenResult {
+    pub ids: Vec<u64>,
+    pub text: str,
+    pub stats: GenStats,
+}
+
+pub struct Rng {
+    pub state: u64,
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    let s = if seed == 0 { 0x9E3779B97F4A7C15 } else { seed }
+    Rng { state: s }
+}
+
+pub fn Rng.next_u64(mut rng: Rng) -> u64 {
+    let x = rng.state
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    rng.state = x
+    x.wrapping_mul(2685821657736338717)
+}
+
+pub fn Rng.next_f32(mut rng: Rng) -> f32 {
+    let v = Rng.next_u64(mut rng) >> 40
+    v.to_f32() / 16777216.0
+}
+
+fn sample_token(logits: [f32], temperature: f32, mut rng: Rng) -> u64 {
+    if temperature <= 0.0 {
+        return argmax(logits)
+    }
+    let max_v = logits[argmax(logits)]
+    let sum: f32 = 0.0
+    let i: u64 = 0
+    while i < logits.len() {
+        sum += std.f32.exp((logits[i] - max_v) / temperature)
+        i += 1
+    }
+    let target = Rng.next_f32(mut rng) * sum
+    let acc: f32 = 0.0
+    let j: u64 = 0
+    while j < logits.len() {
+        acc += std.f32.exp((logits[j] - max_v) / temperature)
+        if acc >= target {
+            return j
+        }
+        j += 1
+    }
+    logits.len() - 1
+}
+
+fn stop_text_seen(text: str) -> bool {
+    text.contains("\nuser:") || text.contains("\nsystem:")
+}
+
+fn token_is_stop(model: Model, id: u64) -> bool {
+    id == model.tokenizer.eos_id || id == model.tokenizer.eot_id
+}
+
+fn find_draft(history: [u64], ngram: u64, lookahead: u64) -> Vec<u64> {
+    let out = Vec.new()
+    let len = history.len()
+    if ngram == 0 || len < ngram + 1 || lookahead == 0 {
+        return out
+    }
+    let suffix_start = len - ngram
+    let s = suffix_start
+    while s > 0 {
+        s -= 1
+        let same = true
+        let j: u64 = 0
+        while j < ngram {
+            if history[s + j] != history[suffix_start + j] {
+                same = false
+                break
+            }
+            j += 1
+        }
+        if same {
+            let dstart = s + ngram
+            let dend = if dstart + lookahead < len { dstart + lookahead } else { len }
+            let k = dstart
+            while k < dend {
+                out.push(history[k])
+                k += 1
+            }
+            return out
+        }
+    }
+    out
+}
+
+/// Runs a single edit generation with optional prompt lookup decoding.
+pub fn generate_edit(model: Model, prompt: Vec<u64>, cfg: GenConfig) -> GenResult needs { std.tasks.Tasks } {
+    let max_seq = if prompt.len() + cfg.max_tokens + cfg.lookahead + 8 < model.context_length {
+        prompt.len() + cfg.max_tokens + cfg.lookahead + 8
+    } else {
+        model.context_length
+    }
+    let state = Inference.new(model, max_seq)
+    let logits = state.prefill(model, prompt, 8)
+    let history = prompt.clone()
+    let ids = Vec.new()
+    let text = ""
+    let rng = Rng.new(cfg.seed)
+    let forward_tokens = prompt.len()
+    let draft_attempts: u64 = 0
+    let draft_tokens: u64 = 0
+    let accepted_drafts: u64 = 0
+    let pld_hits: u64 = 0
+    let done = false
+
+    while !done && ids.len() < cfg.max_tokens {
+        let greedy = argmax(logits)
+        let used_draft = false
+        if cfg.pld && cfg.temperature <= 0.0 && cfg.ngram > 0 && cfg.lookahead > 0 {
+            let la = if cfg.lookahead > 16 { 16 } else { cfg.lookahead }
+            let draft = find_draft(history, cfg.ngram, la)
+            if draft.len() > 0 && draft[0] == greedy {
+                let space = if state.len < max_seq { max_seq - state.len } else { 0 }
+                if space > 0 {
+                    let m0 = draft.len()
+                    let m = if m0 > space { space } else { m0 }
+                    let d = if m == m0 { draft } else { draft.slice(0, m) }
+                    if m > 0 {
+                        pld_hits += 1
+                        draft_attempts += 1
+                        draft_tokens += m
+                        let batch_logits = state.forward_batch(model, d, 2)
+                        forward_tokens += m
+                        let old_len = history.len()
+                        let accept: u64 = 1
+                        let corr: u64 = 0
+                        let have_corr = false
+                        let j: u64 = 1
+                        while j < m {
+                            let g = argmax(batch_logits.slice((j - 1) * model.n_vocab, j * model.n_vocab))
+                            if g == d[j] {
+                                accept += 1
+                            } else {
+                                corr = g
+                                have_corr = true
+                                break
+                            }
+                            j += 1
+                        }
+                        // Emit accepted draft tokens.
+                        let ai: u64 = 0
+                        while ai < accept && !done {
+                            let tok = d[ai]
+                            ids.push(tok)
+                            history.push(tok)
+                            if token_is_stop(model, tok) {
+                                done = true
+                            } else {
+                                let piece = model.tokenizer.decode_one(tok)
+                                text.push(piece)
+                                if stop_text_seen(text) {
+                                    done = true
+                                }
+                            }
+                            if ids.len() >= cfg.max_tokens {
+                                done = true
+                            }
+                            ai += 1
+                        }
+                        if done {
+                            break
+                        }
+                        if have_corr {
+                            // Rewind cache to the accepted prefix, emit correction, then process it.
+                            state.len = old_len + accept
+                            history.truncate(old_len + accept)
+                            ids.push(corr)
+                            history.push(corr)
+                            forward_tokens += 1
+                            if token_is_stop(model, corr) {
+                                done = true
+                            } else {
+                                let piece = model.tokenizer.decode_one(corr)
+                                text.push(piece)
+                                if stop_text_seen(text) || ids.len() >= cfg.max_tokens {
+                                    done = true
+                                }
+                            }
+                            if !done {
+                                logits = state.forward_batch(model, [corr], 1)
+                                accepted_drafts += accept - 1
+                            }
+                        } else {
+                            accepted_drafts += accept - 1
+                            logits = batch_logits.slice((m - 1) * model.n_vocab, m * model.n_vocab)
+                        }
+                        used_draft = true
+                    }
+                }
+            }
+        }
+        if done {
+            break
+        }
+        if !used_draft {
+            let tok = if cfg.temperature <= 0.0 { greedy } else { sample_token(logits, cfg.temperature, mut rng) }
+            ids.push(tok)
+            history.push(tok)
+            if token_is_stop(model, tok) {
+                done = true
+            } else {
+                let piece = model.tokenizer.decode_one(tok)
+                text.push(piece)
+                if stop_text_seen(text) || ids.len() >= cfg.max_tokens {
+                    done = true
+                }
+            }
+            if !done {
+                logits = state.forward_batch(model, [tok], 1)
+                forward_tokens += 1
+            }
+        }
+    }
+
+    let stats = GenStats {
+        prompt_tokens: prompt.len(),
+        generated: ids.len(),
+        forward_tokens,
+        draft_attempts,
+        draft_tokens,
+        accepted_drafts,
+        pld_hits,
+    }
+    GenResult { ids, text, stats }
+}
