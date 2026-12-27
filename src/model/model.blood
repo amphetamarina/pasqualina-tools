@@ -1,9 +1,8 @@
+/// GGUF model loading, metadata validation, tensor lookup, and layer weights.
 namespace pasqualina_tools
 
-pub const GGML_TYPE_F32: u32 = 0
-pub const GGML_TYPE_F16: u32 = 1
-pub const GGML_TYPE_Q5_K: u32 = 13
-pub const GGML_TYPE_Q6_K: u32 = 14
+priv const TENSOR_TABLE_CAPACITY: u64 = 256
+priv const FILE_TYPE_UNKNOWN: u32 = 0
 
 /// Copyable reference to a tensor payload inside the model file buffer.
 @derive(Copy, Eq, Show)
@@ -32,7 +31,7 @@ pub struct LayerWeights {
     pub ffn_down: TensorRef,
 }
 
-fn supported_matrix_type(ty: u32) -> bool {
+priv fn supported_matrix_type(ty: u32) -> bool {
     ty == GGML_TYPE_Q5_K || ty == GGML_TYPE_Q6_K || ty == GGML_TYPE_F32 || ty == GGML_TYPE_F16
 }
 
@@ -58,17 +57,17 @@ pub struct Model {
     pub layers: Vec<LayerWeights>,
 }
 
-fn model_error(move message: str) -> ToolError {
+priv fn model_error(move message: str) -> ToolError {
     ToolError.new(message)
 }
 
-fn missing_tensor(name: str) -> ToolError {
+priv fn missing_tensor(name: str) -> ToolError {
     let msg = "missing tensor: "
     msg.push(name)
     ToolError.new(move msg)
 }
 
-fn find_tensor_ref(metas: Vec<TensorMeta>, name: str) -> TensorRef fails { ToolError } {
+priv fn find_tensor_ref(metas: Vec<TensorMeta>, name: str) -> TensorRef fails { ToolError } {
     for meta in metas {
         if meta.name == name {
             return meta.tref
@@ -77,14 +76,14 @@ fn find_tensor_ref(metas: Vec<TensorMeta>, name: str) -> TensorRef fails { ToolE
     fail missing_tensor(name)
 }
 
-fn require_u32(data: [u8], key: str) -> u32 fails { ToolError } {
+priv fn require_u32(data: [u8], key: str) -> u32 fails { ToolError } {
     let .Some(v) = gguf.get_u32(data, key) else {
         fail model_error("missing GGUF metadata key")
     }
     v
 }
 
-fn require_f32(data: [u8], key: str) -> f32 fails { ToolError } {
+priv fn require_f32(data: [u8], key: str) -> f32 fails { ToolError } {
     let .Some(v) = gguf.get_f32(data, key) else {
         fail model_error("missing GGUF metadata key")
     }
@@ -105,14 +104,14 @@ pub fn Model.load(path: str) -> Model needs { std.sys.Fs } fails { std.sys.IoErr
     let n_heads = require_u32(data, "llama.attention.head_count")?.to_u64()
     let n_kv_heads = require_u32(data, "llama.attention.head_count_kv")?.to_u64()
     let head_dim = require_u32(data, "llama.attention.key_length")?.to_u64()
-    let n_vocab = (gguf.get_u32(data, "llama.vocab_size") ?? 130560).to_u64()
+    let n_vocab = require_u32(data, "llama.vocab_size")?.to_u64()
     let context_length = require_u32(data, "llama.context_length")?.to_u64()
     let rope_theta = require_f32(data, "llama.rope.freq_base")?
     let rms_eps = require_f32(data, "llama.attention.layer_norm_rms_epsilon")?
-    let file_type = gguf.get_u32(data, "general.file_type") ?? 0
+    let file_type = gguf.get_u32(data, "general.file_type") ?? FILE_TYPE_UNKNOWN
     let tokenizer = Tokenizer.from_gguf(data)?
 
-    let tensors = Vec.with_capacity(256)
+    let tensors = Vec.with_capacity(TENSOR_TABLE_CAPACITY)
     let it = gguf.TensorIter.new(info)
     while it.next(data) is .Some(t) {
         let .Some(name) = t.name.to_str(data) else {

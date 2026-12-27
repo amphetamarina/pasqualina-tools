@@ -1,0 +1,44 @@
+/// Little-endian integer reads, half-precision conversion, and ASCII predicates shared by the
+/// model and text modules.
+namespace pasqualina_tools
+
+priv const BYTE_BITS: u64 = 8
+
+pub fn read_u16_le(d: [u8], pos: u64) -> u16 {
+    d[pos].to_u16() | (d[pos + 1].to_u16() << BYTE_BITS.to_u16())
+}
+
+pub fn read_i16_le(d: [u8], pos: u64) -> i16 {
+    read_u16_le(d, pos).to_i16()
+}
+
+pub fn read_u32_le(d: [u8], pos: u64) -> u32 {
+    d[pos].to_u32()
+        | (d[pos + 1].to_u32() << BYTE_BITS.to_u32())
+        | (d[pos + 2].to_u32() << (BYTE_BITS * 2).to_u32())
+        | (d[pos + 3].to_u32() << (BYTE_BITS * 3).to_u32())
+}
+
+pub fn read_i32_le(d: [u8], pos: u64) -> i32 {
+    read_u32_le(d, pos).to_i32()
+}
+
+pub fn read_u64_le(d: [u8], pos: u64) -> u64 {
+    d[pos].to_u64()
+        | (d[pos + 1].to_u64() << BYTE_BITS)
+        | (d[pos + 2].to_u64() << (BYTE_BITS * 2))
+        | (d[pos + 3].to_u64() << (BYTE_BITS * 3))
+        | (d[pos + 4].to_u64() << (BYTE_BITS * 4))
+        | (d[pos + 5].to_u64() << (BYTE_BITS * 5))
+        | (d[pos + 6].to_u64() << (BYTE_BITS * 6))
+        | (d[pos + 7].to_u64() << (BYTE_BITS * 7))
+}
+
+pub fn f16_to_f32(bits: u16) -> f32 {
+    std.f16.from_bits(bits).to_f32()
+}
+
+/// ASCII whitespace used by the guard and voting tokenizers.
+pub fn is_ascii_whitespace(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}

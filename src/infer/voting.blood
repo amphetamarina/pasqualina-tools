@@ -1,4 +1,8 @@
+/// Edit-level majority voting over candidate edits against a source text.
 namespace pasqualina_tools
+
+priv const MAJORITY_HALF_DIVISOR: u64 = 2
+priv const MAJORITY_MINIMUM_EXTRA: u64 = 1
 
 pub struct EditOp {
     pub i1: u64
@@ -11,22 +15,18 @@ pub struct Vote {
     pub count: u64
 }
 
-fn is_ws_byte(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
-}
-
-fn split_ws_preserve(text: str) -> Vec<str> {
+priv fn split_ws_preserve(text: str) -> Vec<str> {
     let out = Vec.new()
     let d: [u8] = text
     let i: u64 = 0
     while i < d.len() {
         let start = i
-        if is_ws_byte(d[i]) {
-            while i < d.len() && is_ws_byte(d[i]) {
+        if is_ascii_whitespace(d[i]) {
+            while i < d.len() && is_ascii_whitespace(d[i]) {
                 i += 1
             }
         } else {
-            while i < d.len() && !is_ws_byte(d[i]) {
+            while i < d.len() && !is_ascii_whitespace(d[i]) {
                 i += 1
             }
         }
@@ -37,11 +37,11 @@ fn split_ws_preserve(text: str) -> Vec<str> {
     out
 }
 
-fn tokens_equal(a: str, b: str) -> bool {
+priv fn tokens_equal(a: str, b: str) -> bool {
     a == b
 }
 
-fn op_equal(a: EditOp, b: EditOp) -> bool {
+priv fn op_equal(a: EditOp, b: EditOp) -> bool {
     if a.i1 != b.i1 || a.i2 != b.i2 || a.rep.len() != b.rep.len() {
         return false
     }
@@ -55,7 +55,7 @@ fn op_equal(a: EditOp, b: EditOp) -> bool {
     true
 }
 
-fn rep_slice(tokens: Vec<str>, from: u64, to: u64) -> Vec<str> {
+priv fn rep_slice(tokens: Vec<str>, from: u64, to: u64) -> Vec<str> {
     let out = Vec.new()
     let i = from
     while i < to {
@@ -65,7 +65,7 @@ fn rep_slice(tokens: Vec<str>, from: u64, to: u64) -> Vec<str> {
     out
 }
 
-fn extract_ops(src: Vec<str>, hyp: Vec<str>) -> Vec<EditOp> {
+priv fn extract_ops(src: Vec<str>, hyp: Vec<str>) -> Vec<EditOp> {
     let out = Vec.new()
     let m = src.len()
     let n = hyp.len()
@@ -124,7 +124,7 @@ fn extract_ops(src: Vec<str>, hyp: Vec<str>) -> Vec<EditOp> {
     out
 }
 
-fn add_vote(mut votes: Vec<Vote>, op: EditOp) {
+priv fn add_vote(mut votes: Vec<Vote>, op: EditOp) {
     let i: u64 = 0
     while i < votes.len() {
         if op_equal(votes[i].op, op) {
@@ -136,12 +136,11 @@ fn add_vote(mut votes: Vec<Vote>, op: EditOp) {
     votes.push(Vote { op: op.clone(), count: 1 })
 }
 
-fn choose_non_overlapping(move qualifying: Vec<Vote>) -> Vec<EditOp> {
+priv fn choose_non_overlapping(move qualifying: Vec<Vote>) -> Vec<EditOp> {
     let chosen = Vec.new()
     for v in move qualifying {
         let op = v.op
-        let overlaps_existing = false
-        for c in chosen {
+        let overlaps_existing = for c in chosen {
             let c1 = c.i1
             let c2 = c.i2
             let overlap = if op.i1 == op.i2 && c1 == c2 {
@@ -153,11 +152,8 @@ fn choose_non_overlapping(move qualifying: Vec<Vote>) -> Vec<EditOp> {
             } else {
                 !(op.i2 <= c1 || c2 <= op.i1)
             }
-            if overlap {
-                overlaps_existing = true
-                break
-            }
-        }
+            if overlap { break true }
+        } else { false }
         if !overlaps_existing {
             chosen.push(op)
         }
@@ -165,7 +161,7 @@ fn choose_non_overlapping(move qualifying: Vec<Vote>) -> Vec<EditOp> {
     chosen
 }
 
-fn apply_ops(move src_toks: Vec<str>, move chosen: Vec<EditOp>) -> str {
+priv fn apply_ops(move src_toks: Vec<str>, move chosen: Vec<EditOp>) -> str {
     let chosen_sorted = chosen
     chosen_sorted.sort_by { a, b => {
         let c = a.i1.cmp(b.i1)
@@ -202,7 +198,7 @@ pub fn majority_vote_edits(src: str, candidates: Vec<str>, min_votes: u64) -> st
         return src.clone()
     }
     let k = candidates.len()
-    let threshold = if min_votes == 0 { k / 2 + 1 } else { min_votes }
+    let threshold = if min_votes == 0 { k / MAJORITY_HALF_DIVISOR + MAJORITY_MINIMUM_EXTRA } else { min_votes }
 
     // Exact consensus fast path.
     let best_count: u64 = 0
@@ -237,13 +233,9 @@ pub fn majority_vote_edits(src: str, candidates: Vec<str>, min_votes: u64) -> st
             let ops = extract_ops(src_toks, hyp)
             let seen: Vec<EditOp> = Vec.new()
             for op in ops {
-                let dupe = false
-                for s in seen {
-                    if op_equal(s, op) {
-                        dupe = true
-                        break
-                    }
-                }
+                let dupe = for s in seen {
+                    if op_equal(s, op) { break true }
+                } else { false }
                 if !dupe {
                     seen.push(op.clone())
                     add_vote(mut votes, op)

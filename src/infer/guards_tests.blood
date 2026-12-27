@@ -1,0 +1,40 @@
+/// Guard behavior tests: protected spans, caps restoration, role stripping, and digit preservation.
+namespace pasqualina_tools
+
+test "guard trims and restores protected spans" {
+    let g = prepare_guard("Email me at a@b.com or visit https://x.test and `code` @here.")
+    assert g.model_input.contains("<MASK_0>")
+    assert g.model_input.contains("<MASK_1>")
+    assert g.model_input.contains("<MASK_2>")
+    assert g.model_input.contains("<MASK_3>")
+    let out = finish_guard(g, "Email me at <MASK_0> or visit <MASK_1> and <MASK_2> <MASK_3>.")
+    assert out == "Email me at a@b.com or visit https://x.test and `code` @here."
+}
+
+test "guard lowercases and restores all caps" {
+    let g = prepare_guard("THIS IS A TEST.")
+    assert g.model_input == "this is a test."
+    assert finish_guard(g, "this is a test.") == "THIS IS A TEST."
+}
+
+test "guard handles mixed caps sentences" {
+    let g = prepare_guard("Clean sentence. THIS IS LOUD.")
+    assert g.model_input == "Clean sentence. this is loud."
+    let out = finish_guard(g, "Clean sentence. this is loud.")
+    assert out == "Clean sentence. THIS IS LOUD."
+}
+
+test "guard strips a leading role label" {
+    let g = prepare_guard("Hello there.")
+    assert finish_guard(g, "assistant: Hello there.") == "Hello there."
+}
+
+test "guard rejects digit changes" {
+    let g = prepare_guard("Version 2 is ready.")
+    assert finish_guard(g, "Version 3 is ready.") == "Version 2 is ready."
+}
+
+test "guard keeps digit multiset changes accepted" {
+    let g = prepare_guard("Version 2 is ready.")
+    assert finish_guard(g, "Version 2 is ready.") == "Version 2 is ready."
+}

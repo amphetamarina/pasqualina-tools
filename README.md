@@ -115,23 +115,34 @@ curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/
 sh /tmp/blood-install.sh
 export PATH="$HOME/.blood/bin:$PATH"
 
-blood check
-blood test
-blood build pasqualina_tools.main -o pasqualina-tools --release
-./pasqualina-tools --version
+./scripts/pasqualina-tools check
+./scripts/pasqualina-tools build
+./target/pasqualina-tools --version
 ```
 
 On Windows, install Blood with its PowerShell installer and build from a Visual Studio developer shell with Clang and `lld-link.exe` on `PATH`:
 
 ```powershell
+& "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe" pkg fetch
 & "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe" check
 & "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe" test
-& "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe" build pasqualina_tools.main -o pasqualina-tools.exe --release
+& "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe" build pasqualina_tools.main -o target\pasqualina-tools.exe --release
 ```
 
 ## Releases
 
 The `Release` GitHub Actions workflow builds binaries for Linux x86-64, Linux arm64, macOS arm64, and Windows x86-64. Pushing a tag such as `v0.1.0` publishes the binaries and `SHA256SUMS.txt` to a GitHub Release. The installer uses those release assets.
+
+## Project layout
+
+- `src/core/` holds shared errors, byte reads, and ASCII predicates.
+- `src/model/` holds GGML constants, GGUF loading, tokenizer, and quantized kernels.
+- `src/infer/` holds the transformer forward pass, decoding, guards, voting, and tests.
+- `src/cli/` holds command line parsing and output.
+- `scripts/pasqualina-tools` runs the development gate and release build.
+- `AGENTS.md`, `ARCHITECTURE.md`, and `docs/style.md` record the repository rules and design.
+
+Magic numbers live in named constants. Format geometry lives in `src/model/ggml.blood`. Kernel thresholds live in `src/model/quant.blood`. Defaults live in `GenConfig` and `EditOptions`.
 
 ## Implementation
 

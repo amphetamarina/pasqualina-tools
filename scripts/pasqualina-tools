@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Development wrapper for pasqualina-tools checks and builds.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+usage() {
+    cat <<'TXT'
+usage: scripts/pasqualina-tools <command> [args...]
+
+Commands:
+  check       Fetch packages, typecheck, test, lint, and check installer syntax
+  typecheck   Run blood check
+  test        Run blood test
+  lint        Run blood lint
+  build       Build pasqualina-tools release binary into target/
+  help        Show this help
+TXT
+}
+
+cmd="${1:-help}"
+if [[ $# -gt 0 ]]; then
+    shift
+fi
+case "$cmd" in
+    check)
+        bash scripts/pasqualina-tools typecheck
+        bash scripts/pasqualina-tools test
+        bash scripts/pasqualina-tools lint
+        bash -n install.sh
+        ;;
+    typecheck)
+        blood pkg fetch
+        blood check
+        ;;
+    test)
+        blood test "$@"
+        ;;
+    lint)
+        blood lint "$@"
+        ;;
+    build)
+        mkdir -p target
+        blood build pasqualina_tools.main -o target/pasqualina-tools --release
+        target/pasqualina-tools --version
+        ;;
+    help|-h|--help)
+        usage
+        ;;
+    *)
+        echo "unknown command: $cmd" >&2
+        usage >&2
+        exit 1
+        ;;
+esac

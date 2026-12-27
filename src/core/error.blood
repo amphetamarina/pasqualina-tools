@@ -1,0 +1,12 @@
+/// Shared recoverable failure type for the Pasqualina tools package.
+namespace pasqualina_tools
+
+/// Error reported by model loading, argument parsing, and first-run model setup.
+@derive(Show)
+pub struct ToolError {
+    pub message: str
+}
+
+pub fn ToolError.new(move message: str) -> ToolError {
+    ToolError { message }
+}

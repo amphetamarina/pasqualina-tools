@@ -1,6 +1,35 @@
+/// Byte-level BPE tokenizer for the MiniCPM5 vocabulary embedded in the GGUF file.
 namespace pasqualina_tools
 
-pub const MASK_ERROR: str = "tokenizer error"
+priv const GPT2_DIRECT_MIN: u32 = 33
+priv const GPT2_DIRECT_MAX: u32 = 126
+priv const GPT2_EXTRA_MIN: u32 = 161
+priv const GPT2_EXTRA_MAX: u32 = 172
+priv const GPT2_LATIN_MIN: u32 = 174
+priv const GPT2_LATIN_MAX: u32 = 255
+priv const GPT2_LOW_MAX: u32 = 32
+priv const GPT2_CONTROL_127: u32 = 127
+priv const GPT2_CONTROL_128_MIN: u32 = 128
+priv const GPT2_CONTROL_160_MAX: u32 = 160
+priv const GPT2_EXTRA_BASE: u32 = 256
+priv const GPT2_EXTRA_LAST: u32 = 288
+priv const GPT2_127_CODE: u32 = 289
+priv const GPT2_LAST_EXTRA_CODE: u32 = 323
+priv const GPT2_CONTROL_OFFSET: u32 = 94
+priv const GPT2_BYTE_173: u8 = 173
+priv const MAX_NUM3_DIGITS: u64 = 3
+priv const UTF8_CONT_MASK: u8 = 0x3F
+priv const UTF8_TWO_MASK: u8 = 0xE0
+priv const UTF8_TWO_TAG: u8 = 0xC0
+priv const UTF8_THREE_MASK: u8 = 0xF0
+priv const UTF8_THREE_TAG: u8 = 0xE0
+priv const UTF8_FOUR_MASK: u8 = 0xF8
+priv const UTF8_FOUR_TAG: u8 = 0xF0
+priv const UTF8_FALLBACK: u32 = 0x3F
+priv const SPACE_CP: u32 = 32
+priv const SPACE_BUFFER_HEADROOM: u64 = 8
+priv const TOKEN_DECODE_HEADROOM: u64 = 16
+priv const DECODE_BYTES_PER_TOKEN: u64 = 4
 
 /// Byte-level BPE tokenizer loaded from a GGUF file.
 pub struct Tokenizer {
@@ -15,7 +44,7 @@ pub struct Tokenizer {
     pub n_merges: u64,
 }
 
-fn tokenizer_error(move message: str) -> ToolError {
+priv fn tokenizer_error(move message: str) -> ToolError {
     ToolError.new(message)
 }
 
@@ -119,75 +148,79 @@ pub fn Tokenizer.from_gguf(data: [u8]) -> Tokenizer fails { ToolError } {
 }
 
 /// Returns the GPT-2 unicode code point used to encode one raw byte.
-fn gpt2_cp_for_byte(b: u8) -> u32 {
+priv fn gpt2_cp_for_byte(b: u8) -> u32 {
     let v = b.to_u32()
-    if (v >= 33 && v <= 126) || (v >= 161 && v <= 172) || (v >= 174 && v <= 255) {
+    if (v >= GPT2_DIRECT_MIN && v <= GPT2_DIRECT_MAX)
+        || (v >= GPT2_EXTRA_MIN && v <= GPT2_EXTRA_MAX)
+        || (v >= GPT2_LATIN_MIN && v <= GPT2_LATIN_MAX) {
         v
-    } else if v <= 32 {
-        256 + v
-    } else if v == 127 {
-        289
-    } else if v >= 128 && v <= 160 {
-        256 + (v - 94)
+    } else if v <= GPT2_LOW_MAX {
+        GPT2_EXTRA_BASE + v
+    } else if v == GPT2_CONTROL_127 {
+        GPT2_127_CODE
+    } else if v >= GPT2_CONTROL_128_MIN && v <= GPT2_CONTROL_160_MAX {
+        GPT2_EXTRA_BASE + (v - GPT2_CONTROL_OFFSET)
     } else {
-        323
+        GPT2_LAST_EXTRA_CODE
     }
 }
 
-fn gpt2_byte_for_cp(cp: u32) -> u8 {
-    if (cp >= 33 && cp <= 126) || (cp >= 161 && cp <= 172) || (cp >= 174 && cp <= 255) {
+priv fn gpt2_byte_for_cp(cp: u32) -> u8 {
+    if (cp >= GPT2_DIRECT_MIN && cp <= GPT2_DIRECT_MAX)
+        || (cp >= GPT2_EXTRA_MIN && cp <= GPT2_EXTRA_MAX)
+        || (cp >= GPT2_LATIN_MIN && cp <= GPT2_LATIN_MAX) {
         cp.to_u8()
-    } else if cp >= 256 && cp <= 288 {
-        (cp - 256).to_u8()
-    } else if cp >= 289 && cp <= 322 {
-        (cp - 289 + 127).to_u8()
-    } else if cp == 323 {
-        173
+    } else if cp >= GPT2_EXTRA_BASE && cp <= GPT2_EXTRA_LAST {
+        (cp - GPT2_EXTRA_BASE).to_u8()
+    } else if cp >= GPT2_127_CODE && cp < GPT2_LAST_EXTRA_CODE {
+        (cp - GPT2_127_CODE + GPT2_CONTROL_127).to_u8()
+    } else if cp == GPT2_LAST_EXTRA_CODE {
+        GPT2_BYTE_173
     } else {
         '?'
     }
 }
 
 /// Decodes one UTF-8 scalar at byte offset `pos`; returns `(codepoint, length)`.
-fn utf8_next(d: [u8], pos: u64) -> (u32, u64) {
+priv fn utf8_next(d: [u8], pos: u64) -> (u32, u64) {
     let b0 = d[pos]
     if b0 < 0x80 {
         return (b0.to_u32(), 1)
     }
-    if (b0 & 0xE0) == 0xC0 && pos + 1 < d.len() {
-        let cp = ((b0 & 0x1F).to_u32() << 6) | (d[pos + 1] & 0x3F).to_u32()
+    if (b0 & UTF8_TWO_MASK) == UTF8_TWO_TAG && pos + 1 < d.len() {
+        let cp = ((b0 & 0x1F).to_u32() << 6) | (d[pos + 1] & UTF8_CONT_MASK).to_u32()
         return (cp, 2)
     }
-    if (b0 & 0xF0) == 0xE0 && pos + 2 < d.len() {
+    if (b0 & UTF8_THREE_MASK) == UTF8_THREE_TAG && pos + 2 < d.len() {
         let cp = ((b0 & 0x0F).to_u32() << 12)
-            | ((d[pos + 1] & 0x3F).to_u32() << 6)
-            | (d[pos + 2] & 0x3F).to_u32()
+            | ((d[pos + 1] & UTF8_CONT_MASK).to_u32() << 6)
+            | (d[pos + 2] & UTF8_CONT_MASK).to_u32()
         return (cp, 3)
     }
-    if (b0 & 0xF8) == 0xF0 && pos + 3 < d.len() {
+    if (b0 & UTF8_FOUR_MASK) == UTF8_FOUR_TAG && pos + 3 < d.len() {
         let cp = ((b0 & 0x07).to_u32() << 18)
-            | ((d[pos + 1] & 0x3F).to_u32() << 12)
-            | ((d[pos + 2] & 0x3F).to_u32() << 6)
-            | (d[pos + 3] & 0x3F).to_u32()
+            | ((d[pos + 1] & UTF8_CONT_MASK).to_u32() << 12)
+            | ((d[pos + 2] & UTF8_CONT_MASK).to_u32() << 6)
+            | (d[pos + 3] & UTF8_CONT_MASK).to_u32()
         return (cp, 4)
     }
-    (0x3F, 1)
+    (UTF8_FALLBACK, 1)
 }
 
-fn is_ascii_digit(cp: u32) -> bool {
+priv fn is_ascii_digit(cp: u32) -> bool {
     cp >= 48 && cp <= 57
 }
 
-fn is_ascii_alpha(cp: u32) -> bool {
+priv fn is_ascii_alpha(cp: u32) -> bool {
     (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
 }
 
-fn is_crlf(cp: u32) -> bool {
+priv fn is_crlf(cp: u32) -> bool {
     cp == 10 || cp == 13
 }
 
-fn is_space_cp(cp: u32) -> bool {
-    if cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 11 || cp == 12 {
+priv fn is_space_cp(cp: u32) -> bool {
+    if cp == SPACE_CP || cp == 9 || cp == 10 || cp == 13 || cp == 11 || cp == 12 {
         return true
     }
     cp == 0xA0
@@ -200,7 +233,7 @@ fn is_space_cp(cp: u32) -> bool {
         || cp == 0x3000
 }
 
-fn is_letter_cp(cp: u32) -> bool {
+priv fn is_letter_cp(cp: u32) -> bool {
     is_ascii_alpha(cp)
         || (cp >= 0x00C0 && cp <= 0x00D6)
         || (cp >= 0x00D8 && cp <= 0x00F6)
@@ -212,16 +245,16 @@ fn is_letter_cp(cp: u32) -> bool {
         || (cp >= 0xFF00 && cp <= 0xFFEF)
 }
 
-fn is_number_cp(cp: u32) -> bool {
+priv fn is_number_cp(cp: u32) -> bool {
     is_ascii_digit(cp) || (cp >= 0x0660 && cp <= 0x0669) || (cp >= 0x06F0 && cp <= 0x06F9)
 }
 
-fn is_prefix_cp(cp: u32) -> bool {
+priv fn is_prefix_cp(cp: u32) -> bool {
     !is_crlf(cp) && !is_letter_cp(cp) && !is_number_cp(cp)
 }
 
 /// Matches a case-insensitive English contraction at `pos`; returns its byte length or 0.
-fn match_contraction(d: [u8], pos: u64) -> u64 {
+priv fn match_contraction(d: [u8], pos: u64) -> u64 {
     if pos >= d.len() || d[pos] != '\'' {
         return 0
     }
@@ -255,13 +288,13 @@ fn match_contraction(d: [u8], pos: u64) -> u64 {
 }
 
 /// Matches the MiniCPM5 pre-tokenizer at `pos` and returns the chunk length.
-fn pretoken_len(d: [u8], pos: u64) -> u64 {
+priv fn pretoken_len(d: [u8], pos: u64) -> u64 {
     let (cp0, l0) = utf8_next(d, pos)
     // num3: 1 to 3 digits
     if is_number_cp(cp0) {
         let at = pos
         let cnt: u64 = 0
-        while at < d.len() && cnt < 3 {
+        while at < d.len() && cnt < MAX_NUM3_DIGITS {
             let (cp, l) = utf8_next(d, at)
             if !is_number_cp(cp) {
                 break
@@ -323,7 +356,7 @@ fn pretoken_len(d: [u8], pos: u64) -> u64 {
     }
     // punctuation: optional single space then one or more non-space non-letter non-number, then CR/LF
     let p = pos
-    if cp0 == 32 && pos + 1 < d.len() {
+    if cp0 == SPACE_CP && pos + 1 < d.len() {
         let (cp1, _) = utf8_next(d, pos + 1)
         if !is_space_cp(cp1) && !is_letter_cp(cp1) && !is_number_cp(cp1) {
             p = pos + 1
@@ -372,7 +405,7 @@ fn pretoken_len(d: [u8], pos: u64) -> u64 {
 
 /// Byte-encodes a raw chunk with GPT-2's bijective byte-to-unicode map.
 pub fn gpt2_encode(raw: [u8]) -> str {
-    let b = std.bytes.Bytes.with_capacity(raw.len() + 8)
+    let b = std.bytes.Bytes.with_capacity(raw.len() + SPACE_BUFFER_HEADROOM)
     for i in 0..raw.len() {
         let cp = gpt2_cp_for_byte(raw[i])
         let _ = b.push_scalar(cp)
@@ -382,14 +415,14 @@ pub fn gpt2_encode(raw: [u8]) -> str {
 
 /// Decodes a GPT-2 byte-encoded token string back to raw UTF-8 text.
 pub fn gpt2_decode(encoded: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(encoded.len() + 8)
+    let out = std.bytes.Bytes.with_capacity(encoded.len() + SPACE_BUFFER_HEADROOM)
     for cp in encoded.chars() {
         out.push_byte(gpt2_byte_for_cp(cp))
     }
     out.into_str_lossy()
 }
 
-fn pair_key(a: str, b: str) -> str {
+priv fn pair_key(a: str, b: str) -> str {
     let key = std.text.with_capacity(a.len() + b.len() + 1)
     key.push(a)
     key.push_byte(1)
@@ -397,7 +430,7 @@ fn pair_key(a: str, b: str) -> str {
     key
 }
 
-fn split_utf8_scalars(s: str) -> Vec<str> {
+priv fn split_utf8_scalars(s: str) -> Vec<str> {
     let out = Vec.new()
     let d: [u8] = s
     let at: u64 = 0
@@ -433,7 +466,7 @@ pub fn Tokenizer.encode(tok: Tokenizer, text: str) -> Vec<u64> {
 }
 
 /// Encodes one pre-tokenizer chunk with direct vocabulary lookup and BPE merges.
-fn encode_chunk(tok: Tokenizer, encoded: str, mut out: Vec<u64>) {
+priv fn encode_chunk(tok: Tokenizer, encoded: str, mut out: Vec<u64>) {
     if tok.token_to_id.lookup_str(encoded) is .Some(id) {
         out.push(id)
         return
@@ -492,7 +525,7 @@ fn encode_chunk(tok: Tokenizer, encoded: str, mut out: Vec<u64>) {
 
 /// Decodes token ids into raw text, skipping control tokens.
 pub fn Tokenizer.decode(tok: Tokenizer, ids: [u64]) -> str {
-    let out = std.bytes.Bytes.with_capacity(ids.len() * 4 + 16)
+    let out = std.bytes.Bytes.with_capacity(ids.len() * DECODE_BYTES_PER_TOKEN + TOKEN_DECODE_HEADROOM)
     for id in ids {
         if id < tok.tokens.len() {
             let tt = tok.token_types[id]

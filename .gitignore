@@ -11,3 +11,4 @@
 *.gguf
 *.part
 /dist/
+/target/

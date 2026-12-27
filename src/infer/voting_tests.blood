@@ -1,0 +1,44 @@
+/// Edit-level majority voting tests: supported edits, dropped edits, merged spans, and default threshold.
+namespace pasqualina_tools
+
+test "majority voting keeps a supported edit" {
+    let src = "I intend to deliver the report until Friday."
+    let candidates: Vec<str> = [
+        "I intend to deliver the report by Friday.",
+        "I intend to deliver the report by Friday.",
+        "I intend to deliver the report by Friday.",
+        "I intend to deliver the report until Friday.",
+        "I intend to deliver the report until Friday.",
+    ]
+    assert majority_vote_edits(src, candidates, 3) == "I intend to deliver the report by Friday."
+}
+
+test "majority voting drops an unsupported edit" {
+    let src = "The team already reviewed the staging build."
+    let candidates: Vec<str> = [
+        "The team already reviewed the staging build.",
+        "The team already reviewed the staging build.",
+        "The team already reviewed the staging build.",
+        "The team already checked the staging build.",
+        "The team already checked the staging build.",
+    ]
+    assert majority_vote_edits(src, candidates, 3) == src
+}
+
+test "majority voting merges independent edits" {
+    let src = "a b c d e"
+    let candidates: Vec<str> = [
+        "a B c d e",
+        "a B c d e",
+        "a B c D e",
+        "a B c D e",
+        "a b c D e",
+    ]
+    assert majority_vote_edits(src, candidates, 3) == "a B c D e"
+}
+
+test "default majority threshold is strict majority" {
+    let src = "one two three"
+    let candidates: Vec<str> = ["one TWO three", "one TWO three", "one two three", "one two three", "one two three"]
+    assert majority_vote_edits(src, candidates, 0) == src
+}
