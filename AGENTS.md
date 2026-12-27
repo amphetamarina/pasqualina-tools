@@ -9,7 +9,7 @@ Pure Blood command line tools for local Pasqualina models. The first tool is a G
 - **Skill:** read the `blood` skill and `blood guide` for syntax and standard library signatures.
 - **Map:** read [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/style.md](docs/style.md) before moving code or adding a module.
 - **Gate:** run `./scripts/pasqualina-tools check` before calling work done. It runs `blood pkg fetch`, `blood check`, `blood test`, `blood lint`, and `bash -n install.sh`.
-- **Release:** the `Release` workflow builds Linux x86-64, Linux arm64, and Windows x86-64 binaries from version tags. The installer downloads only the binary. The model GGUF downloads on first use.
+- **Release:** the `Release` workflow builds Linux x86-64, Linux arm64, macOS arm64, and Windows x86-64 binaries from version tags. The installer downloads only the binary. The model GGUF downloads on first use.
 
 ## Layout
 

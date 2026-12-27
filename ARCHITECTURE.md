@@ -39,4 +39,4 @@ All code uses the `pasqualina_tools` namespace. Folders group by capability, so 
 
 ## Release
 
-The `Release` GitHub Actions workflow builds three binaries for Linux x86-64, Linux arm64, and Windows x86-64. Pushing a `v*` tag publishes the binaries and `SHA256SUMS.txt` to a GitHub Release. `install.sh` fetches the matching asset, verifies the checksum, and adds `~/.pasqualina/bin` to the PATH. The model isn't part of the installer.
+The `Release` GitHub Actions workflow builds four binaries for Linux x86-64, Linux arm64, macOS arm64, and Windows x86-64. Pushing a `v*` tag publishes the binaries and `SHA256SUMS.txt` to a GitHub Release. `install.sh` fetches the matching asset, verifies the checksum, and adds `~/.pasqualina/bin` to the PATH. The model isn't part of the installer.
