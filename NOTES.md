@@ -32,3 +32,4 @@ This file records decisions, checks, and observations for the Pasqualina tools p
 - Fixed `install.sh` to set the temporary download executable before the `--version` smoke test. The public raw installer path from `main` also passed.
 - Re-added the macOS arm64 job on the GitHub `macos-15` runner. The workflow builds it from the repository with Blood and publishes the asset beside Linux and Windows. The installer and documentation include macOS arm64 again.
 - Hardened `install.sh` after a reported piped-install failure: stage the binary inside the install directory, run the version smoke test from there, capture stderr, and clean up staged files on failure. This avoids failures when the temporary directory has the noexec option and reports the real error.
+- Removed the macOS arm64 release job again. Release builds stay on Linux x86-64, Linux arm64, and Windows x86-64, and the installer and docs no longer advertise macOS.
