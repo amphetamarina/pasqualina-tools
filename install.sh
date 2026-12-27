@@ -136,7 +136,13 @@ file_sha256() {
 }
 
 tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/pasqualina-tools.XXXXXX")"
-cleanup() { rm -rf "$tmp_dir"; }
+staged=""
+cleanup() {
+    rm -rf "$tmp_dir"
+    if [[ -n "${staged:-}" && -e "$staged" ]]; then
+        rm -f "$staged"
+    fi
+}
 trap cleanup EXIT
 
 source_binary=""
@@ -178,17 +184,8 @@ else
             warn "could not fetch SHA256SUMS.txt; skipping checksum verification"
         fi
     fi
-    if [[ "$target" != windows-* ]]; then
-        chmod 755 "$downloaded"
-    fi
     source_binary="$downloaded"
 fi
-
-version_output="$("$source_binary" --version 2>/dev/null || true)"
-if [[ "$version_output" != *"$APP"* ]]; then
-    die "downloaded file did not run as $APP (got: ${version_output:-no output})"
-fi
-say "Found $version_output"
 
 mkdir -p "$INSTALL_DIR"
 staged="$INSTALL_DIR/.$bin_name.tmp.$$"
@@ -196,7 +193,15 @@ cp "$source_binary" "$staged"
 if [[ "$target" != windows-* ]]; then
     chmod 755 "$staged"
 fi
+if ! version_output="$("$staged" --version 2>&1)"; then
+    die "installed binary failed to run: ${version_output:-no output}"
+fi
+if [[ "$version_output" != *"$APP"* ]]; then
+    die "installed binary did not report $APP: ${version_output:-no output}"
+fi
+say "Found $version_output"
 mv -f "$staged" "$INSTALL_DIR/$bin_name"
+staged=""
 say "Installed $APP to $INSTALL_DIR/$bin_name"
 
 path_block_marker="# >>> pasqualina-tools >>>"
