@@ -1,0 +1,259 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag to publish, for example v0.1.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-linux-x64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Clang and LLD
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends clang lld
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check and test
+        run: |
+          blood --version
+          clang --version | head -1
+          blood check
+          blood test
+      - name: Build binary
+        run: |
+          mkdir -p dist
+          blood build pasqualina_tools.main -o dist/pasqualina-tools-linux-x86_64 --release
+          chmod +x dist/pasqualina-tools-linux-x86_64
+          dist/pasqualina-tools-linux-x86_64 --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pasqualina-tools-linux-x86_64
+          path: dist/pasqualina-tools-linux-x86_64
+          if-no-files-found: error
+
+  build-linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Clang and LLD
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends clang lld
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check and test
+        run: |
+          blood --version
+          clang --version | head -1
+          blood check
+          blood test
+      - name: Build binary
+        run: |
+          mkdir -p dist
+          blood build pasqualina_tools.main -o dist/pasqualina-tools-linux-arm64 --release
+          chmod +x dist/pasqualina-tools-linux-arm64
+          dist/pasqualina-tools-linux-arm64 --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pasqualina-tools-linux-arm64
+          path: dist/pasqualina-tools-linux-arm64
+          if-no-files-found: error
+
+  build-macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check and test
+        run: |
+          blood --version
+          clang --version | head -1
+          blood check
+          blood test
+      - name: Build binary
+        run: |
+          mkdir -p dist
+          blood build pasqualina_tools.main -o dist/pasqualina-tools-macos-arm64 --release
+          chmod +x dist/pasqualina-tools-macos-arm64
+          dist/pasqualina-tools-macos-arm64 --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pasqualina-tools-macos-arm64
+          path: dist/pasqualina-tools-macos-arm64
+          if-no-files-found: error
+
+  build-windows-x64:
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure Git line endings
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+      - name: Locate MSVC and Windows SDK
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path -LiteralPath $vswhere)) {
+            throw "vswhere.exe not found at $vswhere"
+          }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ([string]::IsNullOrWhiteSpace($vsPath)) {
+            throw "No Visual Studio installation with VC.Tools.x86.x64 found."
+          }
+          $devShellDll = Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Import-Module $devShellDll
+          $beforePath = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $afterPath = $env:PATH -split ';'
+          $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in $beforePath) { if ($p) { [void]$beforeSet.Add($p) } }
+          foreach ($p in $afterPath) {
+            if ($p -and -not $beforeSet.Contains($p)) {
+              $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+            $val = [System.Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+      - name: Locate or install LLVM
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvmVersion = "21.1.8"
+          $llvmArchive = "clang+llvm-$llvmVersion-x86_64-pc-windows-msvc.tar.xz"
+          $llvmSha256 = "749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47"
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (-not ((Test-Path -LiteralPath "$llvmBin\clang.exe") -and (Test-Path -LiteralPath "$llvmBin\lld-link.exe"))) {
+            $llvmRoot = "C:\blood-ci-tools\llvm-$llvmVersion"
+            $llvmBin = Join-Path $llvmRoot "bin"
+            if (-not (Test-Path -LiteralPath "$llvmBin\clang.exe")) {
+              New-Item -ItemType Directory -Force -Path $llvmRoot | Out-Null
+              $archive = Join-Path $env:RUNNER_TEMP $llvmArchive
+              $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$llvmVersion/$llvmArchive"
+              curl.exe -fsSL --retry 3 -o $archive $url
+              if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM $llvmVersion" }
+              $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actual -ne $llvmSha256) { throw "LLVM checksum mismatch: $actual" }
+              tar.exe -xf $archive --strip-components=1 -C $llvmRoot
+              Remove-Item -LiteralPath $archive -Force
+            }
+          }
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "BLOOD_LLVM_DLL=$(Join-Path $llvmBin 'LLVM-C.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BLOOD_LIBLLVM=$(Join-Path $llvmBin 'LLVM-C.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & (Join-Path $llvmBin "clang.exe") --version
+          & (Join-Path $llvmBin "lld-link.exe") --version
+      - name: Install Blood
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP "blood-install.ps1"
+          curl.exe -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -o $installer
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download Blood installer" }
+          pwsh -NoProfile -File $installer -Version latest -NoPathUpdate
+          $bloodDir = Join-Path $env:LOCALAPPDATA "Programs\Blood\bin"
+          if (-not (Test-Path -LiteralPath (Join-Path $bloodDir "blood.exe"))) {
+            throw "blood.exe not found after install at $bloodDir"
+          }
+          $bloodDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "BLOOD_EXE=$(Join-Path $bloodDir 'blood.exe')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Check and test
+        run: |
+          & $env:BLOOD_EXE --version
+          clang.exe --version | Select-Object -First 1
+          & $env:BLOOD_EXE check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:BLOOD_EXE test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build binary
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          & $env:BLOOD_EXE build pasqualina_tools.main -o dist\pasqualina-tools-windows-x86_64.exe --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\dist\pasqualina-tools-windows-x86_64.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pasqualina-tools-windows-x86_64
+          path: dist/pasqualina-tools-windows-x86_64.exe
+          if-no-files-found: error
+
+  release:
+    needs:
+      - build-linux-x64
+      - build-linux-arm64
+      - build-macos-arm64
+      - build-windows-x64
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create checksums
+        run: |
+          cd dist
+          ls -l
+          sha256sum pasqualina-tools-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            tag="${{ inputs.version }}"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          case "$tag" in
+            v[0-9]*) ;;
+            *) echo "error: release tag must start with v and a digit, got '$tag'" >&2; exit 1 ;;
+          esac
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* -R "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" dist/* -R "$GITHUB_REPOSITORY" --title "$tag" --generate-notes
+          fi
+          echo "Published $tag to https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag"

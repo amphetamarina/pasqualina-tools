@@ -6,28 +6,79 @@
 
 Pure Blood command line tools for local Pasqualina models. The first tool edits English and Brazilian Portuguese to English text with Pasqualina 1.1 and reads the GGUF file directly. It doesn't use `llama.cpp` or another inference runtime at runtime.
 
-Target model: [`marinarosa/pasqualina-1.1-GGUF`](https://huggingface.co/marinarosa/pasqualina-1.1-GGUF). The local default is `/home/marina/.local/share/pasqualina/models/pasqualina-1.1-q5_k_m.gguf`.
+Target model: [`marinarosa/pasqualina-1.1-GGUF`](https://huggingface.co/marinarosa/pasqualina-1.1-GGUF).
 
-## Build
+## Install
+
+Install the release binary with the installer:
 
 ```sh
-blood check
-blood test
-blood build pasqualina_tools.main -o pasqualina-tools --release
+curl -fsSL https://raw.githubusercontent.com/amphetamarina/pasqualina-tools/main/install.sh | bash
 ```
+
+The installer downloads the binary for Linux x86-64, Linux arm64, macOS arm64, or Windows x86-64 through Git Bash. It installs `pasqualina-tools` into `~/.pasqualina/bin` and adds that directory to your shell configuration. It doesn't download the model.
+
+Options:
+
+```text
+-h, --help              Show installer help
+-v, --version VERSION   Install a release tag, for example v0.1.0
+-b, --binary PATH       Install a local binary
+    --install-dir DIR   Install to another directory
+    --no-modify-path    Don't update shell configuration files
+    --no-verify         Skip SHA-256 checksum verification
+```
+
+You can also run the installer from a checkout:
+
+```sh
+bash install.sh
+```
+
+Windows users can download `pasqualina-tools-windows-x86_64.exe` from the [releases page](https://github.com/amphetamarina/pasqualina-tools/releases).
+
+## First run and the model
+
+The first command that loads the model downloads the 787 MB `pasqualina-1.1-q5_k_m.gguf` file from Hugging Face into the user data directory:
+
+- Linux and macOS: `~/.local/share/pasqualina/models/pasqualina-1.1-q5_k_m.gguf`
+- Windows: `%LOCALAPPDATA%\pasqualina\models\pasqualina-1.1-q5_k_m.gguf`
+
+The binary requires `curl` for the one-time download. Later runs use the local file and don't check for updates.
+
+Use an existing model file with `--model PATH`, or set `PASQUALINA_MODEL` to choose the default path. Set `PASQUALINA_MODEL_URL` to download from another URL on first use.
 
 ## Use
 
-Edit text from an argument:
+Edit a sentence:
 
 ```sh
-./pasqualina-tools edit "I intend to deliver the report until Friday. The team already reviewed the staging build."
+pasqualina-tools edit "I intend to deliver the report until Friday. The team already reviewed the staging build."
 ```
 
-Edit standard input with high-precision document mode:
+Edit standard input:
 
 ```sh
-printf 'I has a error.' | ./pasqualina-tools edit --document
+printf 'I has a error.' | pasqualina-tools edit
+```
+
+Use document mode with edit-level majority voting over five candidates:
+
+```sh
+printf 'I has a error.' | pasqualina-tools edit --document
+```
+
+Check the installed version and model metadata:
+
+```sh
+pasqualina-tools --version
+pasqualina-tools info
+```
+
+Inspect tokenization:
+
+```sh
+pasqualina-tools tokenize "I has a error."
 ```
 
 The default prompt matches the model card:
@@ -41,7 +92,7 @@ Greedy decoding uses temperature 0 and no repetition penalty. Stops are `</s>`, 
 
 ## Options
 
-- `--model PATH` selects a GGUF file.
+- `--model PATH` selects a GGUF file. Missing explicit paths fail instead of downloading.
 - `--max-tokens N` limits generated tokens. The default is 384.
 - `--temperature F` selects sampling temperature. The default is 0.
 - `--pld` and `--no-pld` turn prompt lookup decoding on or off. It's on by default for greedy decoding.
@@ -53,7 +104,34 @@ Greedy decoding uses temperature 0 and no repetition penalty. Stops are `</s>`, 
 - `--json` emits one JSON object with input, output, and stats.
 - `--stats` prints generation and prompt lookup stats to standard error.
 
-Other commands: `info` prints model metadata and `tokenize` prints token IDs.
+Run `pasqualina-tools edit --help` for the edit option summary.
+
+## Build from source
+
+Requirements are Blood 0.0.25 or newer and Clang 16 or newer.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+sh /tmp/blood-install.sh
+export PATH="$HOME/.blood/bin:$PATH"
+
+blood check
+blood test
+blood build pasqualina_tools.main -o pasqualina-tools --release
+./pasqualina-tools --version
+```
+
+On Windows, install Blood with its PowerShell installer and build from a Visual Studio developer shell with Clang and `lld-link.exe` on `PATH`:
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe" check
+& "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe" test
+& "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe" build pasqualina_tools.main -o pasqualina-tools.exe --release
+```
+
+## Releases
+
+The `Release` GitHub Actions workflow builds binaries for Linux x86-64, Linux arm64, macOS arm64, and Windows x86-64. Pushing a tag such as `v0.1.0` publishes the binaries and `SHA256SUMS.txt` to a GitHub Release. The installer uses those release assets.
 
 ## Implementation
 
@@ -64,6 +142,10 @@ Other commands: `info` prints model metadata and `tokenize` prints token IDs.
 - Guards protect inline code, URLs, emails, and handles, restore sentence case, strip role labels, and preserve digits.
 - Edit-level majority voting selects spans that meet the majority threshold and resolves overlaps by vote count.
 
-## Notes
+## Limits
+
+- The engine supports the Q5_K_M Q5_K and Q6_K model tensors. Other quantizations fail with a clear error.
+- Full Unicode NFC normalization from the Python guards isn't implemented yet.
+- Majority voting uses an LCS edit diff instead of Python `difflib`.
 
 See [NOTES.md](NOTES.md) for decisions, checks, and measurements.

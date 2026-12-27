@@ -1,8 +1,78 @@
 namespace pasqualina_tools
 
-pub const DEFAULT_MODEL_PATH: str = "/home/marina/.local/share/pasqualina/models/pasqualina-1.1-q5_k_m.gguf"
+pub const VERSION: str = "0.1.0"
+pub const DEFAULT_MODEL_PATH: str = "pasqualina-1.1-q5_k_m.gguf"
+pub const DEFAULT_MODEL_URL: str = "https://huggingface.co/marinarosa/pasqualina-1.1-GGUF/resolve/main/pasqualina-1.1-q5_k_m.gguf"
 
 pub const SYSTEM_PROMPT: str = "Edit the text for natural American English grammar and idiom using the fewest possible changes. If no changes are needed, output the text verbatim."
+
+/// Resolves the model path from `PASQUALINA_MODEL`, then the user data directory.
+pub fn default_model_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("PASQUALINA_MODEL") is .Some(p) {
+        return p
+    }
+    if std.os.windows() {
+        if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(base) {
+            let p = std.path.join(base, "pasqualina")
+            p = std.path.join(p, "models")
+            p = std.path.join(p, "pasqualina-1.1-q5_k_m.gguf")
+            return p
+        }
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        let p = std.path.join(home, ".local")
+        p = std.path.join(p, "share")
+        p = std.path.join(p, "pasqualina")
+        p = std.path.join(p, "models")
+        p = std.path.join(p, "pasqualina-1.1-q5_k_m.gguf")
+        return p
+    }
+    DEFAULT_MODEL_PATH
+}
+
+fn model_missing(path: str) -> ToolError {
+    let msg = "model file not found: "
+    msg.push(path)
+    msg.push(" (pass --model PATH or omit --model to download it)")
+    ToolError.new(move msg)
+}
+
+/// Downloads the default Q5_K_M GGUF on first use when the model file is missing.
+pub fn ensure_model(path: str, allow_download: bool) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, ToolError } {
+    if std.sys.Fs.exists(path)? {
+        return ()
+    }
+    if !allow_download {
+        fail model_missing(path)
+    }
+    let url = std.sys.Env.var_non_empty("PASQUALINA_MODEL_URL") ?? DEFAULT_MODEL_URL
+    let dir = std.path.parent(path) catch {
+        std.NotFound { .. } => ".",
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    let part = path.clone()
+    part.push(".part")
+    std.sys.Stdio.eprintln("Downloading the Pasqualina 1.1 Q5_K_M model to $path")
+    std.sys.Stdio.eprintln("This is a one-time download of about 787 MB from Hugging Face.")
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-fsSL")
+    std.sys.arg(mut cmd, "--retry")
+    std.sys.arg(mut cmd, "3")
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "30")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, part)
+    std.sys.arg(mut cmd, url)
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => fail ToolError.new("model download failed; check the network connection and retry"),
+        std.sys.IoError { .. } => fail ToolError.new("curl was not found; install curl or pass --model PATH"),
+    }
+    if !std.sys.Fs.exists(part)? {
+        fail ToolError.new("model download did not create a file")
+    }
+    std.sys.Fs.rename(part, path)?
+    std.sys.Stdio.eprintln("Model download complete.")
+}
 
 pub fn argmax(logits: [f32]) -> u64 {
     let best_i: u64 = 0
@@ -200,9 +270,9 @@ fn json_escape(s: str) -> str {
     out.into_str_lossy()
 }
 
-fn run_edit_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, ToolError, std.Malformed } {
+fn run_edit_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, ToolError, std.Malformed } {
     let opts = EditOptions {
-        model_path: DEFAULT_MODEL_PATH,
+        model_path: default_model_path(),
         max_tokens: 384,
         temperature: 0.0,
         pld: true,
@@ -217,6 +287,7 @@ fn run_edit_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.
     }
     let text = ""
     let have_text = false
+    let model_explicit = false
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
@@ -225,6 +296,7 @@ fn run_edit_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.
         } else if a == "--model" {
             if i + 1 >= args.len() { fail ToolError.new("--model needs a path") }
             opts.model_path = args[i + 1].clone()
+            model_explicit = true
             i += 1
         } else if a == "--max-tokens" {
             if i + 1 >= args.len() { fail ToolError.new("--max-tokens needs a number") }
@@ -287,6 +359,7 @@ fn run_edit_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.
         let raw = std.sys.Stdio.read_all_bytes(4_000_000)?
         raw.to_str()?
     }
+    ensure_model(opts.model_path, !model_explicit)?
     let model = Model.load(opts.model_path)?
     let result = run_one_edit(model, input_text, opts)?
     if opts.json {
@@ -342,8 +415,10 @@ fn run_edit_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.
     0
 }
 
-fn run_info_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, ToolError } {
-    let path = if args.len() >= 2 { args[1] } else { DEFAULT_MODEL_PATH }
+fn run_info_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, ToolError } {
+    let explicit = args.len() >= 2
+    let path = if explicit { args[1].clone() } else { default_model_path() }
+    ensure_model(path, !explicit)?
     let model = Model.load(path)?
     out.push_str("model: ")
     out.push_str(model.path)
@@ -375,9 +450,12 @@ fn run_info_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.
     0
 }
 
-fn run_tokenize_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, ToolError } {
+fn run_tokenize_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, ToolError } {
     let start: u64 = if args.len() >= 2 && args[1].ends_with(".gguf") { 2 } else { 1 }
-    let model = if start == 2 { Model.load(args[1])? } else { Model.load(DEFAULT_MODEL_PATH)? }
+    let explicit = start == 2
+    let path = if explicit { args[1].clone() } else { default_model_path() }
+    ensure_model(path, !explicit)?
+    let model = Model.load(path)?
     let text = join_args(args, start)
     let ids = model.tokenizer.encode(text)
     out.push_byte('[')
@@ -392,14 +470,27 @@ fn run_tokenize_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { 
     0
 }
 
-fn run_args() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, ToolError, std.Malformed } {
+fn run_args() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks, std.sys.Process } fails { std.sys.IoError, ToolError, std.Malformed } {
     let args = std.os.args()
     let out = std.bytes.Bytes.new()
     if args.len() < 1 {
-        std.sys.Stdio.write_out("usage: pasqualina_tools edit|info|tokenize [OPTIONS]\n")?
+        std.sys.Stdio.write_out("usage: pasqualina-tools edit|info|tokenize [OPTIONS]\n")?
         return 2
     }
     let cmd = args[0]
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        let line = "pasqualina-tools $VERSION\n"
+        std.sys.Stdio.write_out(line)?
+        return 0
+    } else if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        let help = "usage: pasqualina-tools edit|info|tokenize [OPTIONS]\n"
+        help.push("  edit      edit text from arguments or standard input\n")
+        help.push("  info      print model metadata\n")
+        help.push("  tokenize  print token IDs for text\n")
+        help.push("The Q5_K_M model downloads on first use unless --model PATH is given.\n")
+        std.sys.Stdio.write_out(help)?
+        return 0
+    }
     if cmd == "edit" {
         return run_edit_command(args, mut out)?
     } else if cmd == "info" {
@@ -407,12 +498,12 @@ fn run_args() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Ta
     } else if cmd == "tokenize" {
         return run_tokenize_command(args, mut out)?
     } else {
-        std.sys.Stdio.write_out("usage: pasqualina_tools edit|info|tokenize [OPTIONS]\n")?
+        std.sys.Stdio.write_out("usage: pasqualina-tools edit|info|tokenize [OPTIONS]\n")?
         return 2
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
     try {
         provide { std.tasks.PoolTasks } {
             run_args()?
