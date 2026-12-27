@@ -1,0 +1,519 @@
+namespace pasqualina_tools
+
+pub const MASK_ERROR: str = "tokenizer error"
+
+/// Byte-level BPE tokenizer loaded from a GGUF file.
+pub struct Tokenizer {
+    pub tokens: Vec<str>,
+    pub token_types: Vec<u32>,
+    pub token_to_id: Map<str, u64>,
+    pub merge_rank: Map<str, u64>,
+    pub bos_id: u64,
+    pub eos_id: u64,
+    pub eot_id: u64,
+    pub add_bos: bool,
+    pub n_merges: u64,
+}
+
+fn tokenizer_error(move message: str) -> ToolError {
+    ToolError.new(message)
+}
+
+/// Loads the GPT-2 style BPE vocabulary and merge table from GGUF KV metadata.
+pub fn Tokenizer.from_gguf(data: [u8]) -> Tokenizer fails { ToolError } {
+    let .Some(tokens_entry) = gguf.find_kv(data, "tokenizer.ggml.tokens") else {
+        fail tokenizer_error("missing tokenizer.ggml.tokens")
+    }
+    let .Some(tokens_info) = tokens_entry.as_array_info(data) else {
+        fail tokenizer_error("invalid tokenizer.ggml.tokens array")
+    }
+    if tokens_info.elem_type != .String {
+        fail tokenizer_error("tokenizer.ggml.tokens is not a string array")
+    }
+
+    let tokens = Vec.with_capacity(tokens_info.count)
+    let token_to_id = Map.with_capacity(tokens_info.count)
+    let pos = tokens_info.data_offset
+    let i: u64 = 0
+    while i < tokens_info.count {
+        let .Some(sr) = gguf.read_str_span(data, pos, gguf.MAX_STR_LEN) else {
+            fail tokenizer_error("truncated tokenizer.ggml.tokens")
+        }
+        let .Some(text) = sr.span.to_str(data) else {
+            fail tokenizer_error("invalid UTF-8 in tokenizer.ggml.tokens")
+        }
+        token_to_id.insert(text.clone(), i)
+        tokens.push(text)
+        pos = sr.next
+        i += 1
+    }
+
+    let token_types = Vec.with_capacity(tokens.len())
+    if gguf.find_kv(data, "tokenizer.ggml.token_type") is .Some(types_entry) {
+        if types_entry.as_array_info(data) is .Some(types_info) {
+            if types_info.elem_type == .Int32 || types_info.elem_type == .Uint32 {
+                let tpos = types_info.data_offset
+                let j: u64 = 0
+                while j < types_info.count {
+                    if tpos + j * 4 + 4 > data.len() {
+                        fail tokenizer_error("truncated tokenizer.ggml.token_type")
+                    }
+                    token_types.push(read_u32_le(data, tpos + j * 4))
+                    j += 1
+                }
+            }
+        }
+    }
+    while token_types.len() < tokens.len() {
+        token_types.push(0)
+    }
+
+    let merge_rank = Map.new()
+    let n_merges = 0
+    if gguf.find_kv(data, "tokenizer.ggml.merges") is .Some(merges_entry) {
+        if merges_entry.as_array_info(data) is .Some(merges_info) {
+            if merges_info.elem_type != .String {
+                fail tokenizer_error("tokenizer.ggml.merges is not a string array")
+            }
+            merge_rank.reserve(merges_info.count)
+            let mpos = merges_info.data_offset
+            let m: u64 = 0
+            while m < merges_info.count {
+                let .Some(sr) = gguf.read_str_span(data, mpos, gguf.MAX_STR_LEN) else {
+                    fail tokenizer_error("truncated tokenizer.ggml.merges")
+                }
+                let .Some(merge) = sr.span.to_str(data) else {
+                    fail tokenizer_error("invalid UTF-8 in tokenizer.ggml.merges")
+                }
+                let sp = std.bytes.find_byte(merge, 0, merge.len(), ' ')
+                if sp < merge.len() {
+                    let key = ""
+                    key.push(merge[0..sp])
+                    key.push_byte(1)
+                    key.push(merge[sp + 1..merge.len()])
+                    merge_rank.insert(key, m)
+                }
+                mpos = sr.next
+                m += 1
+            }
+            n_merges = merges_info.count
+        }
+    }
+
+    let bos_id = gguf.get_u32(data, "tokenizer.ggml.bos_token_id") ?? 0
+    let eos_id = gguf.get_u32(data, "tokenizer.ggml.eos_token_id") ?? 1
+    let add_bos = gguf.get_bool(data, "tokenizer.ggml.add_bos_token") ?? true
+    let eot_id = token_to_id.lookup_str("<|im_end|>") ?? eos_id.to_u64()
+
+    Tokenizer {
+        tokens,
+        token_types,
+        token_to_id,
+        merge_rank,
+        bos_id: bos_id.to_u64(),
+        eos_id: eos_id.to_u64(),
+        eot_id,
+        add_bos,
+        n_merges,
+    }
+}
+
+/// Returns the GPT-2 unicode code point used to encode one raw byte.
+fn gpt2_cp_for_byte(b: u8) -> u32 {
+    let v = b.to_u32()
+    if (v >= 33 && v <= 126) || (v >= 161 && v <= 172) || (v >= 174 && v <= 255) {
+        v
+    } else if v <= 32 {
+        256 + v
+    } else if v == 127 {
+        289
+    } else if v >= 128 && v <= 160 {
+        256 + (v - 94)
+    } else {
+        323
+    }
+}
+
+fn gpt2_byte_for_cp(cp: u32) -> u8 {
+    if (cp >= 33 && cp <= 126) || (cp >= 161 && cp <= 172) || (cp >= 174 && cp <= 255) {
+        cp.to_u8()
+    } else if cp >= 256 && cp <= 288 {
+        (cp - 256).to_u8()
+    } else if cp >= 289 && cp <= 322 {
+        (cp - 289 + 127).to_u8()
+    } else if cp == 323 {
+        173
+    } else {
+        '?'
+    }
+}
+
+/// Decodes one UTF-8 scalar at byte offset `pos`; returns `(codepoint, length)`.
+fn utf8_next(d: [u8], pos: u64) -> (u32, u64) {
+    let b0 = d[pos]
+    if b0 < 0x80 {
+        return (b0.to_u32(), 1)
+    }
+    if (b0 & 0xE0) == 0xC0 && pos + 1 < d.len() {
+        let cp = ((b0 & 0x1F).to_u32() << 6) | (d[pos + 1] & 0x3F).to_u32()
+        return (cp, 2)
+    }
+    if (b0 & 0xF0) == 0xE0 && pos + 2 < d.len() {
+        let cp = ((b0 & 0x0F).to_u32() << 12)
+            | ((d[pos + 1] & 0x3F).to_u32() << 6)
+            | (d[pos + 2] & 0x3F).to_u32()
+        return (cp, 3)
+    }
+    if (b0 & 0xF8) == 0xF0 && pos + 3 < d.len() {
+        let cp = ((b0 & 0x07).to_u32() << 18)
+            | ((d[pos + 1] & 0x3F).to_u32() << 12)
+            | ((d[pos + 2] & 0x3F).to_u32() << 6)
+            | (d[pos + 3] & 0x3F).to_u32()
+        return (cp, 4)
+    }
+    (0x3F, 1)
+}
+
+fn is_ascii_digit(cp: u32) -> bool {
+    cp >= 48 && cp <= 57
+}
+
+fn is_ascii_alpha(cp: u32) -> bool {
+    (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+}
+
+fn is_crlf(cp: u32) -> bool {
+    cp == 10 || cp == 13
+}
+
+fn is_space_cp(cp: u32) -> bool {
+    if cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 11 || cp == 12 {
+        return true
+    }
+    cp == 0xA0
+        || cp == 0x1680
+        || (cp >= 0x2000 && cp <= 0x200A)
+        || cp == 0x2028
+        || cp == 0x2029
+        || cp == 0x202F
+        || cp == 0x205F
+        || cp == 0x3000
+}
+
+fn is_letter_cp(cp: u32) -> bool {
+    is_ascii_alpha(cp)
+        || (cp >= 0x00C0 && cp <= 0x00D6)
+        || (cp >= 0x00D8 && cp <= 0x00F6)
+        || (cp >= 0x00F8 && cp <= 0x02AF)
+        || (cp >= 0x0370 && cp <= 0x1FFF)
+        || (cp >= 0x2C00 && cp <= 0x2FEF)
+        || (cp >= 0x3040 && cp <= 0xD7FF)
+        || (cp >= 0xF900 && cp <= 0xFDCF)
+        || (cp >= 0xFF00 && cp <= 0xFFEF)
+}
+
+fn is_number_cp(cp: u32) -> bool {
+    is_ascii_digit(cp) || (cp >= 0x0660 && cp <= 0x0669) || (cp >= 0x06F0 && cp <= 0x06F9)
+}
+
+fn is_prefix_cp(cp: u32) -> bool {
+    !is_crlf(cp) && !is_letter_cp(cp) && !is_number_cp(cp)
+}
+
+/// Matches a case-insensitive English contraction at `pos`; returns its byte length or 0.
+fn match_contraction(d: [u8], pos: u64) -> u64 {
+    if pos >= d.len() || d[pos] != '\'' {
+        return 0
+    }
+    let rest = pos + 1
+    if rest + 1 > d.len() {
+        return 0
+    }
+    let a = d[rest]
+    if a == 's' || a == 'S' || a == 't' || a == 'T' || a == 'm' || a == 'M' || a == 'd' || a == 'D' {
+        return 2
+    }
+    if rest + 2 <= d.len() {
+        let b = d[rest + 1]
+        if a == 'r' || a == 'R' {
+            if b == 'e' || b == 'E' {
+                return 3
+            }
+        }
+        if a == 'v' || a == 'V' {
+            if b == 'e' || b == 'E' {
+                return 3
+            }
+        }
+        if a == 'l' || a == 'L' {
+            if b == 'l' || b == 'L' {
+                return 3
+            }
+        }
+    }
+    0
+}
+
+/// Matches the MiniCPM5 pre-tokenizer at `pos` and returns the chunk length.
+fn pretoken_len(d: [u8], pos: u64) -> u64 {
+    let (cp0, l0) = utf8_next(d, pos)
+    // num3: 1 to 3 digits
+    if is_number_cp(cp0) {
+        let at = pos
+        let cnt: u64 = 0
+        while at < d.len() && cnt < 3 {
+            let (cp, l) = utf8_next(d, at)
+            if !is_number_cp(cp) {
+                break
+            }
+            at += l
+            cnt += 1
+        }
+        if cnt > 0 {
+            return at - pos
+        }
+    }
+    let clen = match_contraction(d, pos)
+    if clen > 0 {
+        return clen
+    }
+    // optional prefix then one or more letters
+    if is_letter_cp(cp0) {
+        let at = pos
+        while at < d.len() {
+            let (cp, l) = utf8_next(d, at)
+            if !is_letter_cp(cp) {
+                break
+            }
+            at += l
+        }
+        if at > pos {
+            return at - pos
+        }
+    }
+    if is_prefix_cp(cp0) && pos + l0 < d.len() {
+        let (cp1, _) = utf8_next(d, pos + l0)
+        if is_letter_cp(cp1) {
+            let at = pos + l0
+            while at < d.len() {
+                let (cp, l) = utf8_next(d, at)
+                if !is_letter_cp(cp) {
+                    break
+                }
+                at += l
+            }
+            if at > pos + l0 {
+                return at - pos
+            }
+        }
+    }
+    // numbers beyond num3, kept for completeness
+    if is_number_cp(cp0) {
+        let at = pos
+        while at < d.len() {
+            let (cp, l) = utf8_next(d, at)
+            if !is_number_cp(cp) {
+                break
+            }
+            at += l
+        }
+        if at > pos {
+            return at - pos
+        }
+    }
+    // punctuation: optional single space then one or more non-space non-letter non-number, then CR/LF
+    let p = pos
+    if cp0 == 32 && pos + 1 < d.len() {
+        let (cp1, _) = utf8_next(d, pos + 1)
+        if !is_space_cp(cp1) && !is_letter_cp(cp1) && !is_number_cp(cp1) {
+            p = pos + 1
+        }
+    }
+    if p < d.len() {
+        let (cp, l) = utf8_next(d, p)
+        if !is_space_cp(cp) && !is_letter_cp(cp) && !is_number_cp(cp) {
+            let at = p
+            while at < d.len() {
+                let (c, cl) = utf8_next(d, at)
+                if is_space_cp(c) || is_letter_cp(c) || is_number_cp(c) {
+                    break
+                }
+                at += cl
+            }
+            if at > p {
+                while at < d.len() {
+                    let (c, cl) = utf8_next(d, at)
+                    if !is_crlf(c) {
+                        break
+                    }
+                    at += cl
+                }
+                return at - pos
+            }
+        }
+    }
+    // whitespace run
+    if is_space_cp(cp0) {
+        let at = pos
+        while at < d.len() {
+            let (cp, l) = utf8_next(d, at)
+            if !is_space_cp(cp) {
+                break
+            }
+            at += l
+        }
+        if at > pos {
+            return at - pos
+        }
+    }
+    // Fallback consumes one scalar so the caller always makes progress.
+    l0
+}
+
+/// Byte-encodes a raw chunk with GPT-2's bijective byte-to-unicode map.
+pub fn gpt2_encode(raw: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(raw.len() + 8)
+    for i in 0..raw.len() {
+        let cp = gpt2_cp_for_byte(raw[i])
+        let _ = b.push_scalar(cp)
+    }
+    b.into_str() ?? ""
+}
+
+/// Decodes a GPT-2 byte-encoded token string back to raw UTF-8 text.
+pub fn gpt2_decode(encoded: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(encoded.len() + 8)
+    for cp in encoded.chars() {
+        out.push_byte(gpt2_byte_for_cp(cp))
+    }
+    out.into_str_lossy()
+}
+
+fn pair_key(a: str, b: str) -> str {
+    let key = std.text.with_capacity(a.len() + b.len() + 1)
+    key.push(a)
+    key.push_byte(1)
+    key.push(b)
+    key
+}
+
+fn split_utf8_scalars(s: str) -> Vec<str> {
+    let out = Vec.new()
+    let d: [u8] = s
+    let at: u64 = 0
+    while at < d.len() {
+        let (_, l) = utf8_next(d, at)
+        let piece = ""
+        piece.push(s[at..at + l])
+        out.push(piece)
+        at += l
+    }
+    out
+}
+
+/// Encodes `text` into token ids, adding BOS when the model requests it.
+pub fn Tokenizer.encode(tok: Tokenizer, text: str) -> Vec<u64> {
+    let ids = Vec.new()
+    if tok.add_bos {
+        ids.push(tok.bos_id)
+    }
+    let d: [u8] = text
+    let pos = 0
+    while pos < d.len() {
+        let len = pretoken_len(d, pos)
+        if len == 0 {
+            pos += 1
+        } else {
+            let encoded = gpt2_encode(d[pos..pos + len])
+            encode_chunk(tok, encoded, mut ids)
+            pos += len
+        }
+    }
+    ids
+}
+
+/// Encodes one pre-tokenizer chunk with direct vocabulary lookup and BPE merges.
+fn encode_chunk(tok: Tokenizer, encoded: str, mut out: Vec<u64>) {
+    if tok.token_to_id.lookup_str(encoded) is .Some(id) {
+        out.push(id)
+        return
+    }
+    let syms = split_utf8_scalars(encoded)
+    while syms.len() > 1 {
+        let best_rank: u64 = std.u64.MAX
+        let best_idx: u64 = std.u64.MAX
+        let i: u64 = 0
+        while i + 1 < syms.len() {
+            let key = pair_key(syms[i], syms[i + 1])
+            if tok.merge_rank.lookup_str(key) is .Some(rank) {
+                if rank < best_rank || (rank == best_rank && i < best_idx) {
+                    best_rank = rank
+                    best_idx = i
+                }
+            }
+            i += 1
+        }
+        if best_idx == std.u64.MAX {
+            break
+        }
+        let merged = std.text.with_capacity(syms[best_idx].len() + syms[best_idx + 1].len())
+        merged.push(syms[best_idx])
+        merged.push(syms[best_idx + 1])
+        let next = Vec.with_capacity(syms.len() - 1)
+        let j: u64 = 0
+        while j < syms.len() {
+            if j == best_idx {
+                next.push(merged.clone())
+                j += 2
+            } else {
+                next.push(syms[j].clone())
+                j += 1
+            }
+        }
+        syms = next
+    }
+    for sym in syms {
+        if tok.token_to_id.lookup_str(sym) is .Some(id) {
+            out.push(id)
+        } else {
+            // Byte fallback for any symbol missing from the vocabulary.
+            let bytes = gpt2_decode(sym)
+            let raw: [u8] = bytes
+            let k: u64 = 0
+            while k < raw.len() {
+                let single = gpt2_encode(raw[k..k + 1])
+                let id = tok.token_to_id.lookup_str(single) ?? tok.bos_id
+                out.push(id)
+                k += 1
+            }
+        }
+    }
+}
+
+/// Decodes token ids into raw text, skipping control tokens.
+pub fn Tokenizer.decode(tok: Tokenizer, ids: [u64]) -> str {
+    let out = std.bytes.Bytes.with_capacity(ids.len() * 4 + 16)
+    for id in ids {
+        if id < tok.tokens.len() {
+            let tt = tok.token_types[id]
+            if tt >= 3 || id == tok.bos_id || id == tok.eos_id || id == tok.eot_id {
+                continue
+            }
+            let piece = gpt2_decode(tok.tokens[id])
+            out.push_str(piece)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Decodes one token id into raw text.
+pub fn Tokenizer.decode_one(tok: Tokenizer, id: u64) -> str {
+    if id >= tok.tokens.len() {
+        return ""
+    }
+    let tt = tok.token_types[id]
+    if tt >= 3 || id == tok.bos_id || id == tok.eos_id || id == tok.eot_id {
+        return ""
+    }
+    gpt2_decode(tok.tokens[id])
+}

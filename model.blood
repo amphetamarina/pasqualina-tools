@@ -1,0 +1,187 @@
+namespace pasqualina_tools
+
+pub const GGML_TYPE_F32: u32 = 0
+pub const GGML_TYPE_F16: u32 = 1
+pub const GGML_TYPE_Q5_K: u32 = 13
+pub const GGML_TYPE_Q6_K: u32 = 14
+
+/// Copyable reference to a tensor payload inside the model file buffer.
+@derive(Copy, Eq, Show)
+pub struct TensorRef {
+    pub offset: u64,
+    pub byte_len: u64,
+    pub elem_type: u32,
+    pub n_in: u64,
+    pub n_out: u64,
+}
+
+pub struct TensorMeta {
+    pub name: str,
+    pub tref: TensorRef,
+}
+
+@derive(Copy)
+pub struct LayerWeights {
+    pub attn_norm: TensorRef,
+    pub attn_q: TensorRef,
+    pub attn_k: TensorRef,
+    pub attn_v: TensorRef,
+    pub attn_output: TensorRef,
+    pub ffn_norm: TensorRef,
+    pub ffn_gate: TensorRef,
+    pub ffn_up: TensorRef,
+    pub ffn_down: TensorRef,
+}
+
+pub struct Model {
+    pub path: str,
+    pub data: Vec<u8>,
+    pub n_layers: u64,
+    pub n_embd: u64,
+    pub n_ff: u64,
+    pub n_heads: u64,
+    pub n_kv_heads: u64,
+    pub head_dim: u64,
+    pub n_vocab: u64,
+    pub context_length: u64,
+    pub rope_theta: f32,
+    pub rms_eps: f32,
+    pub file_type: u32,
+    pub tokenizer: Tokenizer,
+    pub tensors: Vec<TensorMeta>,
+    pub embed: TensorRef,
+    pub output: TensorRef,
+    pub output_norm: TensorRef,
+    pub layers: Vec<LayerWeights>,
+}
+
+fn model_error(move message: str) -> ToolError {
+    ToolError.new(message)
+}
+
+fn missing_tensor(name: str) -> ToolError {
+    let msg = "missing tensor: "
+    msg.push(name)
+    ToolError.new(move msg)
+}
+
+fn find_tensor_ref(metas: Vec<TensorMeta>, name: str) -> TensorRef fails { ToolError } {
+    for meta in metas {
+        if meta.name == name {
+            return meta.tref
+        }
+    }
+    fail missing_tensor(name)
+}
+
+fn require_u32(data: [u8], key: str) -> u32 fails { ToolError } {
+    let .Some(v) = gguf.get_u32(data, key) else {
+        fail model_error("missing GGUF metadata key")
+    }
+    v
+}
+
+fn require_f32(data: [u8], key: str) -> f32 fails { ToolError } {
+    let .Some(v) = gguf.get_f32(data, key) else {
+        fail model_error("missing GGUF metadata key")
+    }
+    v
+}
+
+/// Loads the GGUF file, metadata, tensor table, and tokenizer.
+pub fn Model.load(path: str) -> Model needs { std.sys.Fs } fails { std.sys.IoError, ToolError } {
+    let data = std.sys.Fs.read(path)?
+    let info = gguf.inspect(data, data.len())
+    if !info.is_ok() {
+        fail model_error("invalid GGUF header or tensor table")
+    }
+
+    let n_layers = require_u32(data, "llama.block_count")?.to_u64()
+    let n_embd = require_u32(data, "llama.embedding_length")?.to_u64()
+    let n_ff = require_u32(data, "llama.feed_forward_length")?.to_u64()
+    let n_heads = require_u32(data, "llama.attention.head_count")?.to_u64()
+    let n_kv_heads = require_u32(data, "llama.attention.head_count_kv")?.to_u64()
+    let head_dim = require_u32(data, "llama.attention.key_length")?.to_u64()
+    let n_vocab = (gguf.get_u32(data, "llama.vocab_size") ?? 130560).to_u64()
+    let context_length = require_u32(data, "llama.context_length")?.to_u64()
+    let rope_theta = require_f32(data, "llama.rope.freq_base")?
+    let rms_eps = require_f32(data, "llama.attention.layer_norm_rms_epsilon")?
+    let file_type = gguf.get_u32(data, "general.file_type") ?? 0
+    let tokenizer = Tokenizer.from_gguf(data)?
+
+    let tensors = Vec.with_capacity(256)
+    let it = gguf.TensorIter.new(info)
+    while it.next(data) is .Some(t) {
+        let .Some(name) = t.name.to_str(data) else {
+            fail model_error("invalid tensor name")
+        }
+        let .Some(span) = gguf.tensor_data_span(info, t) else {
+            fail model_error("invalid tensor data span")
+        }
+        let tref = TensorRef {
+            offset: span.offset,
+            byte_len: span.len,
+            elem_type: t.elem_type,
+            n_in: t.dims[0],
+            n_out: if t.n_dims >= 2 { t.dims[1] } else { 1 },
+        }
+        tensors.push(TensorMeta { name, tref })
+    }
+
+    let embed = find_tensor_ref(tensors, "token_embd.weight")?
+    let output = find_tensor_ref(tensors, "output.weight")?
+    let output_norm = find_tensor_ref(tensors, "output_norm.weight")?
+    let layers = Vec.with_capacity(n_layers)
+    let li = 0
+    while li < n_layers {
+        let lw = LayerWeights {
+            attn_norm: find_tensor_ref(tensors, "blk.$li.attn_norm.weight")?,
+            attn_q: find_tensor_ref(tensors, "blk.$li.attn_q.weight")?,
+            attn_k: find_tensor_ref(tensors, "blk.$li.attn_k.weight")?,
+            attn_v: find_tensor_ref(tensors, "blk.$li.attn_v.weight")?,
+            attn_output: find_tensor_ref(tensors, "blk.$li.attn_output.weight")?,
+            ffn_norm: find_tensor_ref(tensors, "blk.$li.ffn_norm.weight")?,
+            ffn_gate: find_tensor_ref(tensors, "blk.$li.ffn_gate.weight")?,
+            ffn_up: find_tensor_ref(tensors, "blk.$li.ffn_up.weight")?,
+            ffn_down: find_tensor_ref(tensors, "blk.$li.ffn_down.weight")?,
+        }
+        layers.push(lw)
+        li += 1
+    }
+
+    Model {
+        path: path.clone(),
+        data,
+        n_layers,
+        n_embd,
+        n_ff,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        n_vocab,
+        context_length,
+        rope_theta,
+        rms_eps,
+        file_type,
+        tokenizer,
+        tensors,
+        embed,
+        output,
+        output_norm,
+        layers,
+    }
+}
+
+/// Returns the raw bytes of one tensor payload.
+pub fn Model.tensor_bytes(model: Model, tref: TensorRef) -> [u8] {
+    model.data[tref.offset..tref.offset + tref.byte_len]
+}
+
+pub fn Model.layer(model: Model, index: u64) -> LayerWeights {
+    model.layers[index]
+}
+
+/// Number of elements in one tensor row.
+pub fn TensorRef.row_len(t: TensorRef) -> u64 {
+    t.n_in
+}

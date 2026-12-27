@@ -1,0 +1,6 @@
+Package {
+    name: "pasqualina_tools"
+    version: "0.1.0"
+    entry: "pasqualina_tools.main"
+    deps: [Dep { name: "gguf", source: .Blood }]
+}
