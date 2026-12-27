@@ -22,7 +22,7 @@ jobs:
   build-linux-x64:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - name: Install Clang and LLD
@@ -31,13 +31,14 @@ jobs:
           sudo apt-get install -yq --no-install-recommends clang lld
       - name: Install Blood
         run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
           sh /tmp/blood-install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Check and test
         run: |
           blood --version
           clang --version | head -1
+          blood pkg fetch
           blood check
           blood test
       - name: Build binary
@@ -55,7 +56,7 @@ jobs:
   build-linux-arm64:
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - name: Install Clang and LLD
@@ -64,13 +65,14 @@ jobs:
           sudo apt-get install -yq --no-install-recommends clang lld
       - name: Install Blood
         run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
           sh /tmp/blood-install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Check and test
         run: |
           blood --version
           clang --version | head -1
+          blood pkg fetch
           blood check
           blood test
       - name: Build binary
@@ -88,18 +90,19 @@ jobs:
   build-macos-arm64:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - name: Install Blood
         run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
           sh /tmp/blood-install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Check and test
         run: |
           blood --version
           clang --version | head -1
+          blood pkg fetch
           blood check
           blood test
       - name: Build binary
@@ -120,7 +123,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - name: Configure Git line endings
@@ -200,6 +203,8 @@ jobs:
         run: |
           & $env:BLOOD_EXE --version
           clang.exe --version | Select-Object -First 1
+          & $env:BLOOD_EXE pkg fetch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $env:BLOOD_EXE check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $env:BLOOD_EXE test
