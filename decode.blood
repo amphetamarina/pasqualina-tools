@@ -1,5 +1,6 @@
 namespace pasqualina_tools
 
+@derive(Copy)
 pub struct GenConfig {
     pub max_tokens: u64 = 384
     pub temperature: f32 = 0.0
@@ -26,6 +27,7 @@ pub struct GenResult {
     pub stats: GenStats,
 }
 
+@derive(Copy)
 pub struct Rng {
     pub state: u64,
 }

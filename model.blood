@@ -20,7 +20,6 @@ pub struct TensorMeta {
     pub tref: TensorRef,
 }
 
-@derive(Copy)
 pub struct LayerWeights {
     pub attn_norm: TensorRef,
     pub attn_q: TensorRef,
@@ -31,6 +30,10 @@ pub struct LayerWeights {
     pub ffn_gate: TensorRef,
     pub ffn_up: TensorRef,
     pub ffn_down: TensorRef,
+}
+
+fn supported_matrix_type(ty: u32) -> bool {
+    ty == GGML_TYPE_Q5_K || ty == GGML_TYPE_Q6_K || ty == GGML_TYPE_F32 || ty == GGML_TYPE_F16
 }
 
 pub struct Model {
@@ -149,6 +152,23 @@ pub fn Model.load(path: str) -> Model needs { std.sys.Fs } fails { std.sys.IoErr
         li += 1
     }
 
+    if embed.elem_type != GGML_TYPE_Q5_K {
+        fail model_error("unsupported token embedding quantization for this engine")
+    }
+    if !supported_matrix_type(output.elem_type) {
+        fail model_error("unsupported output tensor quantization for this engine")
+    }
+    for lw in layers {
+        if !supported_matrix_type(lw.attn_q.elem_type)
+            || !supported_matrix_type(lw.attn_k.elem_type)
+            || !supported_matrix_type(lw.attn_v.elem_type)
+            || !supported_matrix_type(lw.attn_output.elem_type)
+            || !supported_matrix_type(lw.ffn_gate.elem_type)
+            || !supported_matrix_type(lw.ffn_up.elem_type)
+            || !supported_matrix_type(lw.ffn_down.elem_type) {
+            fail model_error("unsupported layer tensor quantization for this engine")
+        }
+    }
     Model {
         path: path.clone(),
         data,
@@ -178,7 +198,18 @@ pub fn Model.tensor_bytes(model: Model, tref: TensorRef) -> [u8] {
 }
 
 pub fn Model.layer(model: Model, index: u64) -> LayerWeights {
-    model.layers[index]
+    let src = model.layers[index]
+    LayerWeights {
+        attn_norm: src.attn_norm,
+        attn_q: src.attn_q,
+        attn_k: src.attn_k,
+        attn_v: src.attn_v,
+        attn_output: src.attn_output,
+        ffn_norm: src.ffn_norm,
+        ffn_gate: src.ffn_gate,
+        ffn_up: src.ffn_up,
+        ffn_down: src.ffn_down,
+    }
 }
 
 /// Number of elements in one tensor row.

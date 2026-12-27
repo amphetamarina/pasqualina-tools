@@ -234,7 +234,7 @@ pub fn majority_vote_edits(src: str, candidates: Vec<str>, min_votes: u64) -> st
         let cand = candidates[ci]
         if cand != src {
             let hyp = split_ws_preserve(cand)
-            let ops = extract_ops(src_toks.clone(), hyp)
+            let ops = extract_ops(src_toks, hyp)
             let seen: Vec<EditOp> = Vec.new()
             for op in ops {
                 let dupe = false

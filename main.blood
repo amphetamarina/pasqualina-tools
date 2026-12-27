@@ -200,7 +200,7 @@ fn json_escape(s: str) -> str {
     out.into_str_lossy()
 }
 
-fn run_edit_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, ToolError, std.Malformed } {
+fn run_edit_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, ToolError, std.Malformed } {
     let opts = EditOptions {
         model_path: DEFAULT_MODEL_PATH,
         max_tokens: 384,
@@ -342,7 +342,7 @@ fn run_edit_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.
     0
 }
 
-fn run_info_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, ToolError, std.Malformed } {
+fn run_info_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, ToolError } {
     let path = if args.len() >= 2 { args[1] } else { DEFAULT_MODEL_PATH }
     let model = Model.load(path)?
     out.push_str("model: ")
@@ -375,7 +375,7 @@ fn run_info_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.
     0
 }
 
-fn run_tokenize_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, ToolError, std.Malformed } {
+fn run_tokenize_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, ToolError } {
     let start: u64 = if args.len() >= 2 && args[1].ends_with(".gguf") { 2 } else { 1 }
     let model = if start == 2 { Model.load(args[1])? } else { Model.load(DEFAULT_MODEL_PATH)? }
     let text = join_args(args, start)

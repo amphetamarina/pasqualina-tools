@@ -279,7 +279,6 @@ fn restore_case_paragraph(text: str, caps_flags: Vec<bool>, whole_caps: bool) ->
     for f in caps_flags {
         if f {
             any_caps = true
-            break
         }
     }
     if !any_caps {
@@ -407,8 +406,8 @@ pub fn prepare_guard(text: str) -> Guarded {
 /// Post-processes model output with guards from the Pasqualina reference.
 pub fn finish_guard(g: Guarded, output: str) -> str {
     let out0 = strip_role(output.trim().clone())
-    let out1 = restore_case_paragraph(out0, g.caps_flags.clone(), g.whole_caps)
-    let out2 = unmask_tokens(out1, g.tokens.clone())
+    let out1 = restore_case_paragraph(out0, g.caps_flags, g.whole_caps)
+    let out2 = unmask_tokens(out1, g.tokens)
     if out2.is_empty() {
         return g.src.clone()
     }
