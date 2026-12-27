@@ -9,8 +9,6 @@ priv const PROMPT_HEADROOM: u64 = 32
 priv const JSON_HEADROOM: u64 = 16
 priv const JSON_CONTROL_LIMIT: u8 = 32
 priv const STDIN_MAX_BYTES: u64 = 4_000_000
-priv const NANOS_PER_MILLI: u64 = 1_000_000
-priv const SEED_STRIDE: u64 = 104729
 
 pub const SYSTEM_PROMPT: str = "Edit the text for natural American English grammar and idiom using the fewest possible changes. If no changes are needed, output the text verbatim."
 
@@ -119,6 +117,7 @@ pub struct EditOptions {
     pub json: bool = false
     pub stats: bool = false
     pub help: bool = false
+    pub server_url: str = ""
 }
 
 pub struct EditResult {
@@ -163,94 +162,6 @@ priv fn join_args(args: Vec<str>, from: u64) -> str {
     out
 }
 
-priv fn dequote_guarded(g: Guarded, raw: str) -> str {
-    finish_guard(g, raw)
-}
-
-priv fn trimmed_owned(s: str) -> str {
-    let out = ""
-    out.push(s.trim())
-    out
-}
-
-priv fn add_stats(mut total: GenStats, s: GenStats) {
-    total.prompt_tokens += s.prompt_tokens
-    total.generated += s.generated
-    total.forward_tokens += s.forward_tokens
-    total.draft_attempts += s.draft_attempts
-    total.draft_tokens += s.draft_tokens
-    total.accepted_drafts += s.accepted_drafts
-    total.pld_hits += s.pld_hits
-}
-
-priv fn run_one_edit(model: Model, text: str, options: EditOptions) -> EditResult needs { std.tasks.Tasks } fails { ToolError } {
-    let start = std.perf.now_ns()
-    let guards = options.guards
-    let g = prepare_guard(text)
-    let model_input = if guards { g.model_input.clone() } else { trimmed_owned(text) }
-    let prompt = build_prompt(model_input)
-    let ids = model.tokenizer.encode(prompt)
-    if ids.len() + 2 > model.context_length {
-        fail ToolError.new("input exceeds the model context window")
-    }
-    let budget = if options.max_tokens < model.context_length - ids.len() - 1 {
-        options.max_tokens
-    } else {
-        model.context_length - ids.len() - 1
-    }
-    if budget == 0 {
-        fail ToolError.new("no token budget left for output")
-    }
-    let base_src = if guards { g.src.clone() } else { trimmed_owned(text) }
-    let output = ""
-    let total = GenStats {
-        prompt_tokens: 0,
-        generated: 0,
-        forward_tokens: 0,
-        draft_attempts: 0,
-        draft_tokens: 0,
-        accepted_drafts: 0,
-        pld_hits: 0,
-    }
-    let candidates_count = options.majority
-    if options.majority <= 1 {
-        let cfg = GenConfig {
-            max_tokens: budget,
-            temperature: options.temperature,
-            pld: options.pld && options.temperature <= 0.0,
-            lookahead: options.lookahead,
-            ngram: options.ngram,
-            seed: options.seed,
-        }
-        let res = generate_edit(model, ids, cfg)
-        add_stats(mut total, res.stats)
-        output = if guards { dequote_guarded(g, res.text) } else { trimmed_owned(res.text) }
-    } else {
-        let candidates = Vec.with_capacity(options.majority)
-        let temp = if options.temperature > 0.0 { options.temperature } else { DOCUMENT_TEMPERATURE }
-        let ci: u64 = 0
-        while ci < options.majority {
-            let cfg = GenConfig {
-                max_tokens: budget,
-                temperature: temp,
-                pld: false,
-                lookahead: options.lookahead,
-                ngram: options.ngram,
-                seed: options.seed.wrapping_add(ci.wrapping_mul(SEED_STRIDE) + 1),
-            }
-            let res = generate_edit(model, ids, cfg)
-            add_stats(mut total, res.stats)
-            let cand = if guards { dequote_guarded(g, res.text) } else { trimmed_owned(res.text) }
-            candidates.push(cand)
-            ci += 1
-        }
-        output = majority_vote_edits(base_src, candidates, 0)
-        candidates_count = options.majority
-    }
-    let elapsed_ms = (std.perf.now_ns() - start) / NANOS_PER_MILLI
-    EditResult { output, stats: total, elapsed_ms, candidates: candidates_count }
-}
-
 priv fn json_escape(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len() + JSON_HEADROOM)
     let d: [u8] = s
@@ -278,7 +189,7 @@ priv fn json_escape(s: str) -> str {
     out.into_str_lossy()
 }
 
-priv fn run_edit_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, ToolError, std.Malformed } {
+priv fn run_edit_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process, std.sys.Net } fails { std.sys.IoError, ToolError, std.Malformed } {
     let options = EditOptions {
         model_path: default_model_path(),
         max_tokens: DEFAULT_MAX_TOKENS,
@@ -292,6 +203,7 @@ priv fn run_edit_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs {
         json: false,
         stats: false,
         help: false,
+        server_url: std.sys.Env.var_non_empty("PASQUALINA_SERVER") ?? "",
     }
     let text = ""
     let have_text = false
@@ -344,6 +256,10 @@ priv fn run_edit_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs {
             options.json = true
         } else if a == "--stats" {
             options.stats = true
+        } else if a == "--server" {
+            if i + 1 >= args.len() { fail ToolError.new("--server needs a URL") }
+            options.server_url = args[i + 1].clone()
+            i += 1
         } else if a.starts_with("--") {
             fail ToolError.new("unknown option")
         } else {
@@ -367,9 +283,27 @@ priv fn run_edit_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs {
         let raw = std.sys.Stdio.read_all_bytes(STDIN_MAX_BYTES)?
         raw.to_str()?
     }
-    ensure_model(options.model_path, !model_explicit)?
-    let model = Model.load(options.model_path)?
-    let result = run_one_edit(model, input_text, options)?
+    let result = if options.server_url.is_empty() {
+        ensure_model(options.model_path, !model_explicit)?
+        let model = Model.load(options.model_path)?
+        let session = EditSession.new(move model)
+        defer EditSession.close(move session)
+        session.edit(input_text, options)?
+    } else {
+        let start = std.perf.now_ns()
+        let output = send_edit_request(options.server_url, input_text)?
+        let elapsed_ms = (std.perf.now_ns() - start) / NANOS_PER_MILLI
+        let zero = GenStats {
+            prompt_tokens: 0
+            generated: 0
+            forward_tokens: 0
+            draft_attempts: 0
+            draft_tokens: 0
+            accepted_drafts: 0
+            pld_hits: 0
+        }
+        EditResult { output, stats: zero, elapsed_ms, candidates: 0 }
+    }
     if options.json {
         out.push_str("{\"input\":\"")
         out.push_str(json_escape(input_text.trim()))
@@ -428,6 +362,7 @@ priv fn run_info_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 needs {
     let path = if explicit { args[1].clone() } else { default_model_path() }
     ensure_model(path, !explicit)?
     let model = Model.load(path)?
+    defer { let _ = Model.close(move model) }
     out.push_str("model: ")
     out.push_str(model.path)
     out.push_byte('\n')
@@ -464,6 +399,7 @@ priv fn run_tokenize_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 nee
     let path = if explicit { args[1].clone() } else { default_model_path() }
     ensure_model(path, !explicit)?
     let model = Model.load(path)?
+    defer { let _ = Model.close(move model) }
     let text = join_args(args, start)
     let ids = model.tokenizer.encode(text)
     out.push_byte('[')
@@ -478,11 +414,11 @@ priv fn run_tokenize_command(args: Vec<str>, mut out: std.bytes.Bytes) -> u8 nee
     0
 }
 
-priv fn run_args() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks, std.sys.Process } fails { std.sys.IoError, ToolError, std.Malformed } {
+priv fn run_args() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks, std.sys.Process, std.sys.Net } fails { std.sys.IoError, ToolError, std.Malformed } {
     let args = std.os.args()
     let out = std.bytes.Bytes.new()
     if args.len() < 1 {
-        std.sys.Stdio.write_out("usage: pasqualina-tools edit|info|tokenize [OPTIONS]\n")?
+        std.sys.Stdio.write_out("usage: pasqualina-tools edit|serve|info|tokenize [OPTIONS]\n")?
         return 2
     }
     let cmd = args[0]
@@ -491,8 +427,9 @@ priv fn run_args() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tas
         std.sys.Stdio.write_out(line)?
         return 0
     } else if cmd == "--help" || cmd == "-h" || cmd == "help" {
-        let help = "usage: pasqualina-tools edit|info|tokenize [OPTIONS]\n"
+        let help = "usage: pasqualina-tools edit|serve|info|tokenize [OPTIONS]\n"
         help.push("  edit      edit text from arguments or standard input\n")
+        help.push("  serve     serve /health and /edit on localhost\n")
         help.push("  info      print model metadata\n")
         help.push("  tokenize  print token IDs for text\n")
         help.push("The Q5_K_M model downloads on first use unless --model PATH is given.\n")
@@ -501,17 +438,19 @@ priv fn run_args() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tas
     }
     if cmd == "edit" {
         return run_edit_command(args, mut out)?
+    } else if cmd == "serve" {
+        return run_serve_command(args)?
     } else if cmd == "info" {
         return run_info_command(args, mut out)?
     } else if cmd == "tokenize" {
         return run_tokenize_command(args, mut out)?
     } else {
-        std.sys.Stdio.write_out("usage: pasqualina-tools edit|info|tokenize [OPTIONS]\n")?
+        std.sys.Stdio.write_out("usage: pasqualina-tools edit|serve|info|tokenize [OPTIONS]\n")?
         return 2
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net } {
     try {
         provide { std.tasks.PoolTasks } {
             run_args()?

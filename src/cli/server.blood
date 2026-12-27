@@ -1,0 +1,297 @@
+/// Persistent HTTP edit server with warm model, KV cache, and prompt-prefix reuse.
+namespace pasqualina_tools
+
+pub const DEFAULT_SERVER_PORT: u16 = 18422
+priv const HTTP_HEADER_MAX: u64 = 65536
+priv const HTTP_BODY_MAX: u64 = 262144
+priv const HTTP_READ_CHUNK: u64 = 4096
+priv const HTTP_HEADER_END_LEN: u64 = 4
+priv const HTTP_OK: u16 = 200
+priv const HTTP_BAD_REQUEST: u16 = 400
+priv const HTTP_NOT_FOUND: u16 = 404
+priv const HTTP_METHOD_NOT_ALLOWED: u16 = 405
+priv const HTTP_SERVER_ERROR: u16 = 500
+priv const DEFAULT_MAX_REQUESTS: u64 = 0
+
+priv struct HttpRequest {
+    pub method: str
+    pub path: str
+    pub body: str
+}
+
+priv fn find_pattern(d: [u8], needle: [u8]) -> u64 {
+    if needle.len() == 0 {
+        return 0
+    }
+    if d.len() < needle.len() {
+        return d.len()
+    }
+    let last = d.len() - needle.len()
+    let i: u64 = 0
+    while i <= last {
+        let same = true
+        let j: u64 = 0
+        while j < needle.len() {
+            if d[i + j] != needle[j] {
+                same = false
+                break
+            }
+            j += 1
+        }
+        if same {
+            return i
+        }
+        i += 1
+    }
+    d.len()
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn starts_with_ascii_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_content_length(headers: str) -> u64 fails { ToolError } {
+    for line in headers.split("\r\n") {
+        if starts_with_ascii_ci(line, "content-length:") {
+            let value = line[15..line.len()].trim()
+            let n = std.num.parse_u64(value) catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    fail ToolError.new("invalid Content-Length header")
+                },
+            }
+            return n
+        }
+    }
+    0
+}
+
+priv fn read_http_request(client: std.os.Fd) -> HttpRequest needs { std.sys.Net } fails { std.sys.IoError, ToolError } {
+    let buf = std.bytes.Bytes.with_capacity(HTTP_READ_CHUNK)
+    let header_end: u64 = 0
+    while true {
+        let n = std.sys.Net.recv_upto(client, mut buf, HTTP_READ_CHUNK)?
+        if n == 0 {
+            fail ToolError.new("connection closed before HTTP headers")
+        }
+        let d = buf.view_of()
+        let pos = find_pattern(d, b"\r\n\r\n")
+        if pos < d.len() {
+            header_end = pos
+            break
+        }
+        if d.len() > HTTP_HEADER_MAX {
+            fail ToolError.new("HTTP headers too large")
+        }
+    }
+    let header_bytes = buf.view_range(0, header_end)
+    let headers = std.text.from_utf8_lossy(header_bytes)
+    let first_line = headers.split("\r\n")[0]
+    let parts = first_line.split(" ")
+    if parts.len() < 2 {
+        fail ToolError.new("invalid HTTP request line")
+    }
+    let method = parts[0].clone()
+    let path = parts[1].clone()
+    let content_length = parse_content_length(headers)?
+    if content_length > HTTP_BODY_MAX {
+        fail ToolError.new("HTTP body too large")
+    }
+    let body_start = header_end + HTTP_HEADER_END_LEN
+    let needed = body_start + content_length
+    while buf.len() < needed {
+        let n = std.sys.Net.recv_upto(client, mut buf, HTTP_READ_CHUNK)?
+        if n == 0 {
+            break
+        }
+    }
+    if buf.len() < needed {
+        fail ToolError.new("truncated HTTP body")
+    }
+    let body_bytes = buf.view_range(body_start, needed)
+    let body = std.text.from_utf8_lossy(body_bytes)
+    HttpRequest { method, path, body }
+}
+
+priv fn status_reason(status: u16) -> str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        500 => "Internal Server Error",
+        _ => "Error",
+    }
+}
+
+priv fn send_http(client: std.os.Fd, status: u16, body: str) -> bool needs { std.sys.Net } {
+    let head = "HTTP/1.1 "
+    head.push_u64(status.to_u64())
+    head.push_byte(' ')
+    head.push(status_reason(status))
+    head.push("\r\n")
+    head.push("Content-Type: text/plain; charset=utf-8\r\n")
+    head.push("Content-Length: ")
+    head.push_u64(body.len())
+    head.push("\r\nConnection: close\r\n\r\n")
+    let out = std.bytes.Bytes.with_capacity(head.len() + body.len())
+    out.push_str(head)
+    out.push_str(body)
+    let _ = std.sys.Net.send(client, out.view_of()) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
+priv fn handle_connection(mut session: EditSession, move client: std.os.Fd) -> () needs { std.sys.Net, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move client)
+    let request = read_http_request(client) catch {
+        std.sys.IoError { .. } => {
+            send_http(client, HTTP_BAD_REQUEST, "bad request")
+            return ()
+        },
+        ToolError { message } => {
+            send_http(client, HTTP_BAD_REQUEST, message)
+            return ()
+        },
+    }
+    if request.path == "/health" {
+        send_http(client, HTTP_OK, "ok")
+        return ()
+    }
+    if request.path != "/edit" {
+        send_http(client, HTTP_NOT_FOUND, "not found")
+        return ()
+    }
+    if request.method != "POST" {
+        send_http(client, HTTP_METHOD_NOT_ALLOWED, "POST required")
+        return ()
+    }
+    let options = EditOptions {
+        model_path: ""
+        max_tokens: DEFAULT_MAX_TOKENS
+        temperature: DEFAULT_TEMPERATURE
+        pld: DEFAULT_PLD
+        lookahead: DEFAULT_LOOKAHEAD
+        ngram: DEFAULT_NGRAM
+        majority: 0
+        seed: DEFAULT_SEED
+        guards: true
+        json: false
+        stats: false
+        help: false
+    }
+    let result = session.edit(request.body, options) catch {
+        ToolError { message } => {
+            send_http(client, HTTP_SERVER_ERROR, message)
+            return ()
+        },
+    }
+    let _ = send_http(client, HTTP_OK, result.output)
+}
+
+pub fn run_serve_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError, ToolError } {
+    let model_path = default_model_path()
+    let explicit_model = false
+    let port: u16 = DEFAULT_SERVER_PORT
+    let max_requests: u64 = DEFAULT_MAX_REQUESTS
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            let usage = "usage: pasqualina-tools serve [--model PATH] [--port PORT] [--max-requests N]\n"
+            usage.push("serves GET /health and POST /edit on localhost\n")
+            std.sys.Stdio.write_out(usage)?
+            return 0
+        } else if a == "--model" {
+            if i + 1 >= args.len() { fail ToolError.new("--model needs a path") }
+            model_path = args[i + 1].clone()
+            explicit_model = true
+            i += 1
+        } else if a == "--port" {
+            if i + 1 >= args.len() { fail ToolError.new("--port needs a number") }
+            let n = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail ToolError.new("invalid --port value"),
+            }
+            if n > 65535u64 { fail ToolError.new("--port value out of range") }
+            port = n.to_u16()
+            i += 1
+        } else if a == "--max-requests" {
+            if i + 1 >= args.len() { fail ToolError.new("--max-requests needs a number") }
+            max_requests = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail ToolError.new("invalid --max-requests value"),
+            }
+            i += 1
+        } else {
+            fail ToolError.new("unknown option for serve")
+        }
+        i += 1
+    }
+    ensure_model(model_path, !explicit_model)?
+    let model = Model.load(model_path)?
+    std.sys.Stdio.eprintln("Packing quantized weights for SIMD inference...")
+    let packed = PackedWeights.build(model)
+    model.packed = packed
+    let session = EditSession.new(move model)
+    defer EditSession.close(move session)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let banner = "pasqualina-tools serving on http://127.0.0.1:"
+    banner.push_u64(port.to_u64())
+    std.sys.Stdio.eprintln(banner)
+    let handled: u64 = 0
+    while max_requests == 0 || handled < max_requests {
+        let client = std.sys.Net.accept(listener)?
+        handle_connection(mut session, move client)
+        handled += 1
+    }
+    0
+}
+
+/// Sends one edit request to a running `serve` endpoint and returns the response body.
+pub fn send_edit_request(url: str, text: str) -> str needs { std.sys.Net } fails { std.sys.IoError, ToolError } {
+    let rest = if url.starts_with("http://") { url[7..url.len()] } else { url }
+    let slash = std.bytes.find_byte(rest, 0, rest.len(), '/')
+    let hostport = rest[0..slash]
+    let addr = std.sys.SocketAddr.parse(hostport) catch {
+        std.Malformed { .. } => fail ToolError.new("invalid server URL; use http://127.0.0.1:18422"),
+    }
+    let fd = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let req = std.bytes.Bytes.with_capacity(text.len() + 128)
+    req.push_str("POST /edit HTTP/1.1\r\nHost: ")
+    req.push_str(hostport)
+    req.push_str("\r\nContent-Type: text/plain\r\nContent-Length: ")
+    req.push_u64(text.len())
+    req.push_str("\r\nConnection: close\r\n\r\n")
+    req.push_str(text)
+    std.sys.Net.send(fd, req.view_of())?
+    let response = std.bytes.Bytes.with_capacity(4096)
+    while true {
+        let n = std.sys.Net.recv_upto(fd, mut response, HTTP_READ_CHUNK)?
+        if n == 0 { break }
+        if response.len() > HTTP_BODY_MAX + HTTP_HEADER_MAX {
+            fail ToolError.new("server response too large")
+        }
+    }
+    let data = response.view_of()
+    let head_end = find_pattern(data, b"\r\n\r\n")
+    if head_end >= data.len() {
+        fail ToolError.new("server returned an invalid HTTP response")
+    }
+    let body_bytes = data[head_end + HTTP_HEADER_END_LEN..data.len()]
+    std.text.from_utf8_lossy(body_bytes)
+}

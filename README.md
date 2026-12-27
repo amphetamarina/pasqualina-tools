@@ -68,6 +68,20 @@ Use document mode with edit-level majority voting over five candidates:
 printf 'I has a error.' | pasqualina-tools edit --document
 ```
 
+For fast repeated use, run the resident server in one terminal:
+
+```sh
+pasqualina-tools serve --port 18422
+```
+
+Send edits to it from another terminal:
+
+```sh
+pasqualina-tools edit --server http://127.0.0.1:18422 "I has a error."
+```
+
+Or set `PASQUALINA_SERVER=http://127.0.0.1:18422` and use `pasqualina-tools edit` normally. The server keeps the model mapped, reuses the KV cache and prompt prefixes, and repacks weights for SIMD inference once at startup. It uses about 1.7 GB of resident memory.
+
 Check the installed version and model metadata:
 
 ```sh
@@ -103,6 +117,8 @@ Greedy decoding uses temperature 0 and no repetition penalty. Stops are `</s>`, 
 - `--seed N` sets the sampling seed.
 - `--json` emits one JSON object with input, output, and stats.
 - `--stats` prints generation and prompt lookup stats to standard error.
+- `--server URL` sends the edit to a running `serve` process.
+- `serve [--port PORT]` starts the local HTTP server with `/health` and `POST /edit`.
 
 Run `pasqualina-tools edit --help` for the edit option summary.
 
@@ -148,8 +164,9 @@ Magic numbers live in named constants. Format geometry lives in `src/model/ggml.
 
 - GGUF v3 metadata, tensor table, and tokenizer parsing use the Blood `gguf` package.
 - The tokenizer is byte-level BPE with the MiniCPM5 pre-tokenizer. It matched `llama-tokenize` on the standard prompt and mixed-script samples.
-- Matrix kernels read Q5_K and Q6_K blocks directly and use SIMD batch kernels for verification.
-- Prompt lookup decoding drafts continuations from earlier n-grams and verifies them in one batched forward pass.
+- Matrix kernels read Q5_K and Q6_K blocks directly. The server packs quantized weights for SIMD Q5_K/Q6_K inference with quantized activations.
+- The GGUF file is memory-mapped. A resident session reuses the KV cache and prompt prefixes across requests.
+- Prompt lookup decoding is adaptive and shuts off after repeated early rejections. In packed server mode it stays off because verification costs more than it saves on short edits.
 - Guards protect inline code, URLs, emails, and handles, restore sentence case, strip role labels, and preserve digits.
 - Edit-level majority voting selects spans that meet the majority threshold and resolves overlaps by vote count.
 

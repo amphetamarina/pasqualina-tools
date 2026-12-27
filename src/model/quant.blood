@@ -7,12 +7,6 @@ priv const F32_BYTES: u64 = 4
 priv const F16_BYTES: u64 = 2
 priv const SIGNED_BYTE_LIMIT: u8 = 128
 priv const SIGNED_BYTE_MODULUS: i32 = 256
-priv const MIN_PARALLEL_WORK: u64 = 2_500_000
-priv const PARALLEL_MIN_OUTPUT: u64 = 64
-priv const BATCH_PARALLEL_MIN_OUTPUT: u64 = 128
-priv const ROW_CHUNK_ROWS: u64 = 64
-priv const LARGE_ROW_THRESHOLD: u64 = 8192
-priv const LARGE_ROW_CHUNK_ROWS: u64 = 256
 priv const Q6_K_HIGH_SHIFT_0: u32 = 0
 priv const Q6_K_HIGH_SHIFT_1: u32 = 2
 priv const Q6_K_HIGH_SHIFT_2: u32 = 4
@@ -42,8 +36,28 @@ priv fn i8_to_f32(v: u8) -> f32 {
     }
 }
 
+/// Sums of each 16-element slice of `x`, used by Q5_K scale and min terms.
+priv fn subblock_sums16(x: [f32]) -> Vec<f32> {
+    let count = x.len() / Q6_K_SCALE_GROUP_ELEMS
+    let sums: Vec<f32> = Vec.filled(count, 0.0)
+    let g: u64 = 0
+    while g < count {
+        let base = g * Q6_K_SCALE_GROUP_ELEMS
+        let sum: f32 = 0.0
+        let i: u64 = 0
+        while i < Q6_K_SCALE_GROUP_ELEMS {
+            sum += x[base + i]
+            i += 1
+        }
+        sums[g] = sum
+        g += 1
+    }
+    sums
+}
+
 /// Dot product between one Q5_K quantized row and a float vector.
-pub fn dot_q5_k_row(bytes: [u8], row_off: u64, x: [f32], n_in: u64) -> f32 {
+@inline(always)
+pub fn dot_q5_k_row(bytes: [u8], row_off: u64, x: [f32], n_in: u64, sums16: [f32]) -> f32 {
     let acc: f32 = 0.0
     let nb = n_in / QK_K
     let bi: u64 = 0
@@ -66,19 +80,35 @@ pub fn dot_q5_k_row(bytes: [u8], row_off: u64, x: [f32], n_in: u64) -> f32 {
             let d2 = d * sc2.to_f32()
             let m2 = dmin * mn2.to_f32()
             let ql = qs + step * Q5_K_SUBBLOCK_BYTES
+            let xbase = xb + step * Q5_K_STEP_ELEMS
+            let acc_lo = std.simd.f32x8.splat(0.0)
+            let acc_hi = std.simd.f32x8.splat(0.0)
             let l: u64 = 0
             while l < SUBBLOCK_ELEMS {
-                let low = (bytes[ql + l] & NIBBLE_MASK).to_u32()
-                let high = (bytes[ql + l] >> NIBBLE_SHIFT).to_u32()
-                let qb = bytes[qh + l].to_u32()
-                let q1 = low + (if (qb & u1) != 0 { Q5_K_HIGH_BIT } else { 0 })
-                let q2 = high + (if (qb & u2) != 0 { Q5_K_HIGH_BIT } else { 0 })
-                let w1 = d1 * q1.to_f32() - m1
-                let w2 = d2 * q2.to_f32() - m2
-                acc += w1 * x[xb + step * Q5_K_STEP_ELEMS + l]
-                acc += w2 * x[xb + step * Q5_K_STEP_ELEMS + SUBBLOCK_ELEMS + l]
-                l += 1
+                let q1a: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+                let q2a: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+                let k: u64 = 0
+                while k < SIMD_LANES {
+                    let idx = l + k
+                    let low = (bytes[ql + idx] & NIBBLE_MASK).to_u32()
+                    let high = (bytes[ql + idx] >> NIBBLE_SHIFT).to_u32()
+                    let qb = bytes[qh + idx].to_u32()
+                    q1a[k] = low + (if (qb & u1) != 0 { Q5_K_HIGH_BIT } else { 0 })
+                    q2a[k] = high + (if (qb & u2) != 0 { Q5_K_HIGH_BIT } else { 0 })
+                    k += 1
+                }
+                let v1 = std.simd.u32x8.from_array(q1a).to_f32()
+                let v2 = std.simd.u32x8.from_array(q2a).to_f32()
+                acc_lo = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(x, xbase + l), acc_lo)
+                acc_hi = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(x, xbase + SUBBLOCK_ELEMS + l), acc_hi)
+                l += SIMD_LANES
             }
+            let low_dot = std.simd.f32x8.reduce_add(acc_lo)
+            let high_dot = std.simd.f32x8.reduce_add(acc_hi)
+            let s_lo = sums16[xbase / Q6_K_SCALE_GROUP_ELEMS] + sums16[xbase / Q6_K_SCALE_GROUP_ELEMS + 1]
+            let hbase = xbase + SUBBLOCK_ELEMS
+            let s_hi = sums16[hbase / Q6_K_SCALE_GROUP_ELEMS] + sums16[hbase / Q6_K_SCALE_GROUP_ELEMS + 1]
+            acc += d1 * low_dot - m1 * s_lo + d2 * high_dot - m2 * s_hi
             step += 1
             u1 <<= 2
             u2 <<= 2
@@ -89,6 +119,7 @@ pub fn dot_q5_k_row(bytes: [u8], row_off: u64, x: [f32], n_in: u64) -> f32 {
 }
 
 /// Dot product between one Q6_K quantized row and a float vector.
+@inline(always)
 pub fn dot_q6_k_row(bytes: [u8], row_off: u64, x: [f32], n_in: u64) -> f32 {
     let acc: f32 = 0.0
     let nb = n_in / QK_K
@@ -105,26 +136,49 @@ pub fn dot_q6_k_row(bytes: [u8], row_off: u64, x: [f32], n_in: u64) -> f32 {
             let ql = ql0 + half * Q6_K_QL_HALF_BYTES
             let qh = qh0 + half * Q6_K_QH_HALF_BYTES
             let sc = sc0 + half * Q6_K_SCALES_HALF_BYTES
-            let l: u64 = 0
-            while l < SUBBLOCK_ELEMS {
-                let qh_byte = bytes[qh + l].to_u32()
-                let ql_low = bytes[ql + l].to_u32()
-                let ql_high = bytes[ql + Q6_K_PAIR_STRIDE + l].to_u32()
-                let is = l / Q6_K_SCALE_GROUP_ELEMS
-                let q1 = ((ql_low & NIBBLE_MASK.to_u32()) | (((qh_byte >> Q6_K_HIGH_SHIFT_0) & Q6_K_HIGH_MASK) << NIBBLE_SHIFT.to_u32())).to_i32() - Q6_K_QUANT_ZERO
-                let q2 = ((ql_high & NIBBLE_MASK.to_u32()) | (((qh_byte >> Q6_K_HIGH_SHIFT_1) & Q6_K_HIGH_MASK) << NIBBLE_SHIFT.to_u32())).to_i32() - Q6_K_QUANT_ZERO
-                let q3 = ((ql_low >> NIBBLE_SHIFT.to_u32()) | (((qh_byte >> NIBBLE_SHIFT) & 3) << 4)).to_i32() - Q6_K_QUANT_ZERO
-                let q4 = ((ql_high >> NIBBLE_SHIFT.to_u32()) | (((qh_byte >> Q6_K_HIGH_SHIFT_3) & Q6_K_HIGH_MASK) << NIBBLE_SHIFT.to_u32())).to_i32() - Q6_K_QUANT_ZERO
-                let s0 = d * i8_to_f32(bytes[sc + is])
-                let s2 = d * i8_to_f32(bytes[sc + is + Q6_K_SCALE_STRIDE])
-                let s4 = d * i8_to_f32(bytes[sc + is + Q6_K_SCALE_STRIDE * 2])
-                let s6 = d * i8_to_f32(bytes[sc + is + Q6_K_SCALE_STRIDE * 3])
-                let base = xb + half * Q6_K_HALF_ELEMS
-                acc += s0 * q1.to_f32() * x[base + l]
-                acc += s2 * q2.to_f32() * x[base + l + Q6_K_PAIR_STRIDE]
-                acc += s4 * q3.to_f32() * x[base + l + Q6_K_THIRD_STRIDE]
-                acc += s6 * q4.to_f32() * x[base + l + Q6_K_FOURTH_STRIDE]
-                l += 1
+            let base = xb + half * Q6_K_HALF_ELEMS
+            let group: u64 = 0
+            while group < 2 {
+                let lstart = group * Q6_K_SCALE_GROUP_ELEMS
+                let s0 = d * i8_to_f32(bytes[sc + group])
+                let s2 = d * i8_to_f32(bytes[sc + group + Q6_K_SCALE_STRIDE])
+                let s4 = d * i8_to_f32(bytes[sc + group + Q6_K_SCALE_STRIDE * 2])
+                let s6 = d * i8_to_f32(bytes[sc + group + Q6_K_SCALE_STRIDE * 3])
+                let acc1 = std.simd.f32x8.splat(0.0)
+                let acc2 = std.simd.f32x8.splat(0.0)
+                let acc3 = std.simd.f32x8.splat(0.0)
+                let acc4 = std.simd.f32x8.splat(0.0)
+                let j: u64 = 0
+                while j < Q6_K_SCALE_GROUP_ELEMS {
+                    let a1: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+                    let a2: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+                    let a3: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+                    let a4: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+                    let k: u64 = 0
+                    while k < SIMD_LANES {
+                        let l = lstart + j + k
+                        let qh_byte = bytes[qh + l].to_u32()
+                        let ql_low = bytes[ql + l].to_u32()
+                        let ql_high = bytes[ql + Q6_K_PAIR_STRIDE + l].to_u32()
+                        a1[k] = ((ql_low & NIBBLE_MASK.to_u32()) | (((qh_byte >> Q6_K_HIGH_SHIFT_0) & Q6_K_HIGH_MASK) << NIBBLE_SHIFT.to_u32())).to_i32() - Q6_K_QUANT_ZERO
+                        a2[k] = ((ql_high & NIBBLE_MASK.to_u32()) | (((qh_byte >> Q6_K_HIGH_SHIFT_1) & Q6_K_HIGH_MASK) << NIBBLE_SHIFT.to_u32())).to_i32() - Q6_K_QUANT_ZERO
+                        a3[k] = ((ql_low >> NIBBLE_SHIFT.to_u32()) | (((qh_byte >> Q6_K_HIGH_SHIFT_2) & Q6_K_HIGH_MASK) << NIBBLE_SHIFT.to_u32())).to_i32() - Q6_K_QUANT_ZERO
+                        a4[k] = ((ql_high >> NIBBLE_SHIFT.to_u32()) | (((qh_byte >> Q6_K_HIGH_SHIFT_3) & Q6_K_HIGH_MASK) << NIBBLE_SHIFT.to_u32())).to_i32() - Q6_K_QUANT_ZERO
+                        k += 1
+                    }
+                    let v1 = std.simd.i32x8.from_array(a1).to_f32()
+                    let v2 = std.simd.i32x8.from_array(a2).to_f32()
+                    let v3 = std.simd.i32x8.from_array(a3).to_f32()
+                    let v4 = std.simd.i32x8.from_array(a4).to_f32()
+                    let l0 = lstart + j
+                    acc1 = std.simd.f32x8.fma(v1, std.simd.f32x8.load_slice(x, base + l0), acc1)
+                    acc2 = std.simd.f32x8.fma(v2, std.simd.f32x8.load_slice(x, base + l0 + Q6_K_PAIR_STRIDE), acc2)
+                    acc3 = std.simd.f32x8.fma(v3, std.simd.f32x8.load_slice(x, base + l0 + Q6_K_THIRD_STRIDE), acc3)
+                    acc4 = std.simd.f32x8.fma(v4, std.simd.f32x8.load_slice(x, base + l0 + Q6_K_FOURTH_STRIDE), acc4)
+                    j += SIMD_LANES
+                }
+                acc += s0 * std.simd.f32x8.reduce_add(acc1) + s2 * std.simd.f32x8.reduce_add(acc2) + s4 * std.simd.f32x8.reduce_add(acc3) + s6 * std.simd.f32x8.reduce_add(acc4)
+                group += 1
             }
             half += 1
         }
@@ -155,6 +209,7 @@ pub fn dot_f16_row(bytes: [u8], row_off: u64, x: [f32], n_in: u64) -> f32 {
     acc
 }
 
+@inline(always)
 pub fn row_bytes_for(t: TensorRef) -> u64 {
     if t.elem_type == GGML_TYPE_Q5_K {
         (t.n_in / QK_K) * Q5_K_BLOCK_BYTES
@@ -169,9 +224,10 @@ pub fn row_bytes_for(t: TensorRef) -> u64 {
     }
 }
 
-priv fn dot_row_for(t: TensorRef, bytes: [u8], off: u64, x: [f32]) -> f32 {
+@inline(always)
+priv fn dot_row_for(t: TensorRef, bytes: [u8], off: u64, x: [f32], sums16: [f32]) -> f32 {
     if t.elem_type == GGML_TYPE_Q5_K {
-        dot_q5_k_row(bytes, off, x, t.n_in)
+        dot_q5_k_row(bytes, off, x, t.n_in, sums16)
     } else if t.elem_type == GGML_TYPE_Q6_K {
         dot_q6_k_row(bytes, off, x, t.n_in)
     } else if t.elem_type == GGML_TYPE_F32 {
@@ -183,9 +239,11 @@ priv fn dot_row_for(t: TensorRef, bytes: [u8], off: u64, x: [f32]) -> f32 {
 
 pub fn matvec_seq_into(bytes: [u8], t: TensorRef, x: [f32], mut out: [f32]) {
     let row_bytes = row_bytes_for(t)
+    let sums16 = subblock_sums16(x)
+    let sums_view: [f32] = sums16
     let row: u64 = 0
     while row < t.n_out {
-        out[row] = dot_row_for(t, bytes, t.offset + row * row_bytes, x)
+        out[row] = dot_row_for(t, bytes, t.offset + row * row_bytes, x, sums_view)
         row += 1
     }
 }
@@ -202,12 +260,14 @@ pub fn matvec(bytes: [u8], t: TensorRef, x: [f32]) -> Vec<f32> needs { std.tasks
     if work >= MIN_PARALLEL_WORK && width > 1 && t.n_out >= PARALLEL_MIN_OUTPUT {
         let chunk: u64 = if t.n_out >= LARGE_ROW_THRESHOLD { LARGE_ROW_CHUNK_ROWS } else { ROW_CHUNK_ROWS }
         let c = if chunk < t.n_out { chunk } else { t.n_out }
+        let sums16 = subblock_sums16(x)
+        let sums_view: [f32] = sums16
         std.tasks.par_for_chunks_mut(mut out, c, |ci: u64, mut part: [f32]| -> () {
             let row0 = ci * c
             let i: u64 = 0
             while i < part.len() {
                 let row = row0 + i
-                part[i] = dot_row_for(t, bytes, t.offset + row * row_bytes, x)
+                part[i] = dot_row_for(t, bytes, t.offset + row * row_bytes, x, sums_view)
                 i += 1
             }
         })

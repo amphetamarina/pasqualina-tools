@@ -1,0 +1,507 @@
+/// Repacked row-major quantized weights and SIMD quantized-activation dot products for the
+/// resident server path.
+namespace pasqualina_tools
+
+priv const Q8_MAX: f32 = 127.0
+priv const Q6_BYTE_OFFSET: i32 = 256
+priv const BLOCKS_PER_N_256: u64 = QK_K
+
+@derive(Copy)
+pub struct PackedEntry {
+    pub orig_offset: u64
+    pub kind: u32
+    pub q_offset: u64
+    pub scale_offset: u64
+    pub n_in: u64
+    pub n_out: u64
+}
+
+pub struct PackedWeights {
+    pub entries: Vec<PackedEntry>
+    pub q_data: Vec<u8>
+    pub scale_data: Vec<f32>
+}
+
+pub struct QuantizedX {
+    pub q: Vec<u8>
+    pub scales: Vec<f32>
+    pub sums16: Vec<f32>
+}
+
+pub struct QuantizedBatch {
+    pub q: Vec<u8>
+    pub scales: Vec<f32>
+    pub sums16: Vec<f32>
+}
+
+pub fn PackedWeights.empty() -> PackedWeights {
+    PackedWeights { entries: Vec.new(), q_data: Vec.new(), scale_data: Vec.new() }
+}
+
+pub fn PackedWeights.ready(w: PackedWeights) -> bool {
+    w.entries.len() > 0
+}
+
+pub fn PackedWeights.find(w: PackedWeights, orig_offset: u64) -> Option<PackedEntry> {
+    for e in w.entries {
+        if e.orig_offset == orig_offset {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+priv fn push_signed_byte(q: i32, mut out: Vec<u8>) {
+    let byte = if q < 0 { (q + Q6_BYTE_OFFSET).to_u8() } else { q.to_u8() }
+    out.push(byte)
+}
+
+priv fn pack_q5_k(bytes: [u8], t: TensorRef, mut q: Vec<u8>, mut scales: Vec<f32>) {
+    let row_bytes = (t.n_in / QK_K) * Q5_K_BLOCK_BYTES
+    let row: u64 = 0
+    while row < t.n_out {
+        let row_base = t.offset + row * row_bytes
+        let bi: u64 = 0
+        while bi < t.n_in / QK_K {
+            let p = row_base + bi * Q5_K_BLOCK_BYTES
+            let d = f16_to_f32(read_u16_le(bytes, p))
+            let dmin = f16_to_f32(read_u16_le(bytes, p + Q5_K_DMIN_OFFSET))
+            let scales_p = p + Q5_K_SCALES_OFFSET
+            let qh = p + Q5_K_QH_OFFSET
+            let qs = p + Q5_K_QS_OFFSET
+            let step: u64 = 0
+            let u1: u32 = 1
+            let u2: u32 = 2
+            while step < Q5_K_SUBBLOCKS {
+                let (sc1, mn1) = scale_min_k4(scales_p, step * 2, bytes)
+                let (sc2, mn2) = scale_min_k4(scales_p, step * 2 + 1, bytes)
+                scales.push(d * sc1.to_f32())
+                scales.push(dmin * mn1.to_f32())
+                scales.push(d * sc2.to_f32())
+                scales.push(dmin * mn2.to_f32())
+                let ql = qs + step * Q5_K_SUBBLOCK_BYTES
+                let l: u64 = 0
+                while l < SUBBLOCK_ELEMS {
+                    let low = (bytes[ql + l] & NIBBLE_MASK).to_u32()
+                    let qb = bytes[qh + l].to_u32()
+                    q.push((low + (if (qb & u1) != 0 { Q5_K_HIGH_BIT } else { 0 })).to_u8())
+                    l += 1
+                }
+                let l2: u64 = 0
+                while l2 < SUBBLOCK_ELEMS {
+                    let high = (bytes[ql + l2] >> NIBBLE_SHIFT).to_u32()
+                    let qb = bytes[qh + l2].to_u32()
+                    q.push((high + (if (qb & u2) != 0 { Q5_K_HIGH_BIT } else { 0 })).to_u8())
+                    l2 += 1
+                }
+                step += 1
+                u1 <<= 2
+                u2 <<= 2
+            }
+            bi += 1
+        }
+        row += 1
+    }
+}
+
+priv fn pack_q6_k(bytes: [u8], t: TensorRef, mut q: Vec<u8>, mut scales: Vec<f32>) {
+    let row_bytes = (t.n_in / QK_K) * Q6_K_BLOCK_BYTES
+    let row: u64 = 0
+    while row < t.n_out {
+        let row_base = t.offset + row * row_bytes
+        let bi: u64 = 0
+        while bi < t.n_in / QK_K {
+            let p = row_base + bi * Q6_K_BLOCK_BYTES
+            let d = f16_to_f32(read_u16_le(bytes, p + Q6_K_D_OFFSET))
+            let ql0 = p
+            let qh0 = p + Q6_K_QH_OFFSET
+            let sc0 = p + Q6_K_SCALES_OFFSET
+            let g: u64 = 0
+            while g < Q6_K_SCALES_HALF_BYTES * Q6_K_SCALE_STRIDE {
+                scales.push(d * i8_to_f32(bytes[sc0 + g]))
+                g += 1
+            }
+            let half: u64 = 0
+            while half < Q6_K_HALVES {
+                let ql = ql0 + half * Q6_K_QL_HALF_BYTES
+                let qh = qh0 + half * Q6_K_QH_HALF_BYTES
+                let stream: u64 = 0
+                while stream < 4 {
+                    let l: u64 = 0
+                    while l < SUBBLOCK_ELEMS {
+                        let ql_low = bytes[ql + l].to_u32()
+                        let ql_high = bytes[ql + Q6_K_PAIR_STRIDE + l].to_u32()
+                        let qh_byte = bytes[qh + l].to_u32()
+                        let raw = if stream == 0 {
+                            (ql_low & NIBBLE_MASK.to_u32()) | (((qh_byte >> Q6_K_HIGH_SHIFT_0) & Q6_K_HIGH_MASK) << NIBBLE_SHIFT.to_u32())
+                        } else if stream == 1 {
+                            (ql_high & NIBBLE_MASK.to_u32()) | (((qh_byte >> Q6_K_HIGH_SHIFT_1) & Q6_K_HIGH_MASK) << NIBBLE_SHIFT.to_u32())
+                        } else if stream == 2 {
+                            (ql_low >> NIBBLE_SHIFT.to_u32()) | (((qh_byte >> Q6_K_HIGH_SHIFT_2) & Q6_K_HIGH_MASK) << NIBBLE_SHIFT.to_u32())
+                        } else {
+                            (ql_high >> NIBBLE_SHIFT.to_u32()) | (((qh_byte >> Q6_K_HIGH_SHIFT_3) & Q6_K_HIGH_MASK) << NIBBLE_SHIFT.to_u32())
+                        }
+                        push_signed_byte(raw.to_i32() - Q6_K_QUANT_ZERO, mut q)
+                        l += 1
+                    }
+                    stream += 1
+                }
+                half += 1
+            }
+            bi += 1
+        }
+        row += 1
+    }
+}
+
+pub fn PackedWeights.build(model: Model) -> PackedWeights {
+    let refs = Vec.new()
+    for lw in model.layers {
+        refs.push(lw.attn_q)
+        refs.push(lw.attn_k)
+        refs.push(lw.attn_v)
+        refs.push(lw.attn_output)
+        refs.push(lw.ffn_gate)
+        refs.push(lw.ffn_up)
+        refs.push(lw.ffn_down)
+    }
+    refs.push(model.output)
+    let total_q: u64 = 0
+    let total_s: u64 = 0
+    for t in refs {
+        if t.elem_type == GGML_TYPE_Q5_K {
+            total_q += t.n_in * t.n_out
+            total_s += (t.n_in / SUBBLOCK_ELEMS) * 2 * t.n_out
+        } else if t.elem_type == GGML_TYPE_Q6_K {
+            total_q += t.n_in * t.n_out
+            total_s += (t.n_in / Q6_K_SCALE_GROUP_ELEMS) * t.n_out
+        }
+    }
+    let q_data: Vec<u8> = Vec.with_capacity(total_q)
+    let scale_data: Vec<f32> = Vec.with_capacity(total_s)
+    let entries = Vec.with_capacity(refs.len())
+    let bytes = model.data.view_of()
+    for t in refs {
+        if t.elem_type == GGML_TYPE_Q5_K {
+            let qoff = q_data.len()
+            let soff = scale_data.len()
+            pack_q5_k(bytes, t, mut q_data, mut scale_data)
+            entries.push(PackedEntry { orig_offset: t.offset, kind: t.elem_type, q_offset: qoff, scale_offset: soff, n_in: t.n_in, n_out: t.n_out })
+        } else if t.elem_type == GGML_TYPE_Q6_K {
+            let qoff = q_data.len()
+            let soff = scale_data.len()
+            pack_q6_k(bytes, t, mut q_data, mut scale_data)
+            entries.push(PackedEntry { orig_offset: t.offset, kind: t.elem_type, q_offset: qoff, scale_offset: soff, n_in: t.n_in, n_out: t.n_out })
+        }
+    }
+    PackedWeights { entries, q_data, scale_data }
+}
+
+priv fn quantize_x(x: [f32], n_in: u64) -> QuantizedX {
+    let count = n_in / Q6_K_SCALE_GROUP_ELEMS
+    let q = Vec.with_capacity(n_in)
+    let scales = Vec.with_capacity(n_in / QK_K)
+    let sums16 = Vec.with_capacity(count)
+    let nb = n_in / QK_K
+    let bi: u64 = 0
+    while bi < nb {
+        let xb = bi * QK_K
+        let max_abs: f32 = 0.0
+        let i: u64 = 0
+        while i < QK_K {
+            let v = x[xb + i]
+            let a = if v < 0.0 { -v } else { v }
+            if a > max_abs { max_abs = a }
+            i += 1
+        }
+        let scale = if max_abs <= 0.0 { 1.0 } else { max_abs / Q8_MAX }
+        scales.push(scale)
+        let g: u64 = 0
+        while g < Q6_K_SCALE_GROUP_ELEMS {
+            let xbase = xb + g * Q6_K_SCALE_GROUP_ELEMS
+            let sum: f32 = 0.0
+            let j: u64 = 0
+            while j < Q6_K_SCALE_GROUP_ELEMS {
+                let v = x[xbase + j]
+                sum += v
+                let scaled = (v / scale).round()
+                let qi = if scaled > Q8_MAX { Q8_MAX.to_i32() } else if scaled < -Q8_MAX { (-Q8_MAX).to_i32() } else { scaled.to_i32() }
+                push_signed_byte(qi, mut q)
+                j += 1
+            }
+            sums16.push(sum)
+            g += 1
+        }
+        bi += 1
+    }
+    QuantizedX { q, scales, sums16 }
+}
+
+priv fn packed_q5_row(entry: PackedEntry, row: u64, q_data: [u8], scale_data: [f32], qx: QuantizedX) -> f32 {
+    let xq: [u8] = qx.q
+    let xscales: [f32] = qx.scales
+    let sums16: [f32] = qx.sums16
+    let qrow = entry.q_offset + row * entry.n_in
+    let srow = entry.scale_offset + row * (entry.n_in / SUBBLOCK_ELEMS) * 2
+    let nb = entry.n_in / QK_K
+    let acc: f32 = 0.0
+    let bi: u64 = 0
+    while bi < nb {
+        let dx = xscales[bi]
+        let xb = bi * QK_K
+        let qb = qrow + xb
+        let step: u64 = 0
+        while step < Q5_K_SUBBLOCKS {
+            let xoff = xb + step * Q5_K_STEP_ELEMS
+            let qoff = qb + step * Q5_K_STEP_ELEMS
+            let av = std.simd.u8x32.usdot(std.simd.i32x8.splat(0), std.simd.u8x32.load(q_data, qoff), std.simd.i8x32.load(xq, xoff))
+            let bv = std.simd.u8x32.usdot(std.simd.i32x8.splat(0), std.simd.u8x32.load(q_data, qoff + SUBBLOCK_ELEMS), std.simd.i8x32.load(xq, xoff + SUBBLOCK_ELEMS))
+            let low_dot = std.simd.i32x8.reduce_add(av).to_f32() * dx
+            let high_dot = std.simd.i32x8.reduce_add(bv).to_f32() * dx
+            let group = xb / SUBBLOCK_ELEMS + step * 2
+            let so = srow + group * 2
+            let s_lo = sums16[xoff / Q6_K_SCALE_GROUP_ELEMS] + sums16[xoff / Q6_K_SCALE_GROUP_ELEMS + 1]
+            let hx = xoff + SUBBLOCK_ELEMS
+            let s_hi = sums16[hx / Q6_K_SCALE_GROUP_ELEMS] + sums16[hx / Q6_K_SCALE_GROUP_ELEMS + 1]
+            acc += scale_data[so] * low_dot - scale_data[so + 1] * s_lo
+            acc += scale_data[so + 2] * high_dot - scale_data[so + 3] * s_hi
+            step += 1
+        }
+        bi += 1
+    }
+    acc
+}
+
+priv fn packed_q6_row(entry: PackedEntry, row: u64, q_data: [u8], scale_data: [f32], qx: QuantizedX) -> f32 {
+    let xq: [u8] = qx.q
+    let xscales: [f32] = qx.scales
+    let qrow = entry.q_offset + row * entry.n_in
+    let srow = entry.scale_offset + row * (entry.n_in / Q6_K_SCALE_GROUP_ELEMS)
+    let nb = entry.n_in / QK_K
+    let acc: f32 = 0.0
+    let bi: u64 = 0
+    while bi < nb {
+        let dx = xscales[bi]
+        let xb = bi * QK_K
+        let qb = qrow + xb
+        let sb = srow + bi * 16
+        let g: u64 = 0
+        while g < 16 {
+            let off = g * Q6_K_SCALE_GROUP_ELEMS
+            let qv = std.simd.i16x16.widen_i8(std.simd.i8x16.load(q_data, qb + off))
+            let xv = std.simd.i16x16.widen_i8(std.simd.i8x16.load(xq, xb + off))
+            let av = std.simd.i16x16.madd(qv, xv)
+            let dot = std.simd.i32x8.reduce_add(av).to_f32() * dx
+            acc += scale_data[sb + g] * dot
+            g += 1
+        }
+        bi += 1
+    }
+    acc
+}
+
+priv fn packed_row(entry: PackedEntry, row: u64, q_data: [u8], scale_data: [f32], qx: QuantizedX) -> f32 {
+    if entry.kind == GGML_TYPE_Q5_K {
+        packed_q5_row(entry, row, q_data, scale_data, qx)
+    } else {
+        packed_q6_row(entry, row, q_data, scale_data, qx)
+    }
+}
+
+pub fn packed_matvec(weights: PackedWeights, entry: PackedEntry, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = Vec.filled(entry.n_out, 0.0)
+    let qx = quantize_x(x, entry.n_in)
+    let qd: [u8] = weights.q_data
+    let sd: [f32] = weights.scale_data
+    let work = entry.n_out * entry.n_in
+    let width = std.tasks.Tasks.width()
+    if work >= MIN_PARALLEL_WORK && width > 1 && entry.n_out >= PARALLEL_MIN_OUTPUT {
+        let chunk: u64 = if entry.n_out >= LARGE_ROW_THRESHOLD { LARGE_ROW_CHUNK_ROWS } else { ROW_CHUNK_ROWS }
+        let c = if chunk < entry.n_out { chunk } else { entry.n_out }
+        std.tasks.par_for_chunks_mut(mut out, c, |ci: u64, mut part: [f32]| -> () {
+            let row0 = ci * c
+            let i: u64 = 0
+            while i < part.len() {
+                part[i] = packed_row(entry, row0 + i, qd, sd, qx)
+                i += 1
+            }
+        })
+    } else {
+        let row: u64 = 0
+        while row < entry.n_out {
+            out[row] = packed_row(entry, row, qd, sd, qx)
+            row += 1
+        }
+    }
+    out
+}
+
+priv fn quantize_x_batch(x_batch: [f32], batch: u64, n_in: u64) -> QuantizedBatch {
+    let q: Vec<u8> = Vec.with_capacity(batch * n_in)
+    let scales: Vec<f32> = Vec.with_capacity(batch * (n_in / QK_K))
+    let sums16: Vec<f32> = Vec.with_capacity(batch * (n_in / Q6_K_SCALE_GROUP_ELEMS))
+    let b: u64 = 0
+    while b < batch {
+        let part = x_batch[b * n_in..(b + 1) * n_in]
+        let one = quantize_x(part, n_in)
+        q.append_move(move one.q)
+        scales.append_move(move one.scales)
+        sums16.append_move(move one.sums16)
+        b += 1
+    }
+    QuantizedBatch { q, scales, sums16 }
+}
+
+priv fn packed_q5_batch_row(entry: PackedEntry, row: u64, q_data: [u8], scale_data: [f32], qb: QuantizedBatch, batch: u64, mut acc: [f32]) {
+    let xq: [u8] = qb.q
+    let xscales: [f32] = qb.scales
+    let sums16: [f32] = qb.sums16
+    let qrow = entry.q_offset + row * entry.n_in
+    let srow = entry.scale_offset + row * (entry.n_in / SUBBLOCK_ELEMS) * 2
+    let nb = entry.n_in / QK_K
+    let bi: u64 = 0
+    while bi < nb {
+        let xb = bi * QK_K
+        let qb_base = qrow + xb
+        let step: u64 = 0
+        while step < Q5_K_SUBBLOCKS {
+            let xoff = xb + step * Q5_K_STEP_ELEMS
+            let qoff = qb_base + step * Q5_K_STEP_ELEMS
+            let qlow = std.simd.u8x32.load(q_data, qoff)
+            let qhigh = std.simd.u8x32.load(q_data, qoff + SUBBLOCK_ELEMS)
+            let group = xb / SUBBLOCK_ELEMS + step * 2
+            let so = srow + group * 2
+            let d1 = scale_data[so]
+            let m1 = scale_data[so + 1]
+            let d2 = scale_data[so + 2]
+            let m2 = scale_data[so + 3]
+            let b: u64 = 0
+            while b < batch {
+                let dx = xscales[b * nb + bi]
+                let xb_off = b * entry.n_in + xoff
+                let av = std.simd.u8x32.usdot(std.simd.i32x8.splat(0), qlow, std.simd.i8x32.load(xq, xb_off))
+                let bv = std.simd.u8x32.usdot(std.simd.i32x8.splat(0), qhigh, std.simd.i8x32.load(xq, xb_off + SUBBLOCK_ELEMS))
+                let low_dot = std.simd.i32x8.reduce_add(av).to_f32() * dx
+                let high_dot = std.simd.i32x8.reduce_add(bv).to_f32() * dx
+                let sbase = b * (entry.n_in / Q6_K_SCALE_GROUP_ELEMS)
+                let s_lo = sums16[sbase + xoff / Q6_K_SCALE_GROUP_ELEMS] + sums16[sbase + xoff / Q6_K_SCALE_GROUP_ELEMS + 1]
+                let hx = xoff + SUBBLOCK_ELEMS
+                let s_hi = sums16[sbase + hx / Q6_K_SCALE_GROUP_ELEMS] + sums16[sbase + hx / Q6_K_SCALE_GROUP_ELEMS + 1]
+                acc[b] += d1 * low_dot - m1 * s_lo + d2 * high_dot - m2 * s_hi
+                b += 1
+            }
+            step += 1
+        }
+        bi += 1
+    }
+}
+
+priv fn packed_q6_batch_row(entry: PackedEntry, row: u64, q_data: [u8], scale_data: [f32], qb: QuantizedBatch, batch: u64, mut acc: [f32]) {
+    let xq: [u8] = qb.q
+    let xscales: [f32] = qb.scales
+    let qrow = entry.q_offset + row * entry.n_in
+    let srow = entry.scale_offset + row * (entry.n_in / Q6_K_SCALE_GROUP_ELEMS)
+    let nb = entry.n_in / QK_K
+    let bi: u64 = 0
+    while bi < nb {
+        let xb = bi * QK_K
+        let qb_base = qrow + xb
+        let sb = srow + bi * 16
+        let g: u64 = 0
+        while g < 16 {
+            let off = g * Q6_K_SCALE_GROUP_ELEMS
+            let qv = std.simd.i16x16.widen_i8(std.simd.i8x16.load(q_data, qb_base + off))
+            let wscale = scale_data[sb + g]
+            let b: u64 = 0
+            while b < batch {
+                let dx = xscales[b * nb + bi]
+                let xv = std.simd.i16x16.widen_i8(std.simd.i8x16.load(xq, b * entry.n_in + xb + off))
+                let av = std.simd.i16x16.madd(qv, xv)
+                let dot = std.simd.i32x8.reduce_add(av).to_f32() * dx
+                acc[b] += wscale * dot
+                b += 1
+            }
+            g += 1
+        }
+        bi += 1
+    }
+}
+
+pub fn packed_matvec_batch(weights: PackedWeights, entry: PackedEntry, x_batch: [f32], batch: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = Vec.filled(batch * entry.n_out, 0.0)
+    if batch == 1 {
+        let one = packed_matvec(weights, entry, x_batch)
+        let i: u64 = 0
+        while i < entry.n_out {
+            out[i] = one[i]
+            i += 1
+        }
+        return out
+    }
+    let qb = quantize_x_batch(x_batch, batch, entry.n_in)
+    let qd: [u8] = weights.q_data
+    let sd: [f32] = weights.scale_data
+    let work = entry.n_out * entry.n_in * batch
+    let width = std.tasks.Tasks.width()
+    if width > 1 && entry.n_out >= PACKED_BATCH_MIN_OUTPUT && work >= PACKED_BATCH_MIN_WORK {
+        let workers = if width < entry.n_out { width } else { entry.n_out }
+        let parts = std.tasks.run_workers(workers, |wid: u64| -> Vec<f32> {
+            let lo = wid * entry.n_out / workers
+            let hi = (wid + 1) * entry.n_out / workers
+            let rows = hi - lo
+            let local: Vec<f32> = Vec.filled(batch * rows, 0.0)
+            let acc: Vec<f32> = Vec.filled(batch, 0.0)
+            let row = lo
+            while row < hi {
+                let b0: u64 = 0
+                while b0 < batch { acc[b0] = 0.0; b0 += 1 }
+                if entry.kind == GGML_TYPE_Q5_K {
+                    packed_q5_batch_row(entry, row, qd, sd, qb, batch, mut acc)
+                } else {
+                    packed_q6_batch_row(entry, row, qd, sd, qb, batch, mut acc)
+                }
+                let b: u64 = 0
+                while b < batch {
+                    local[b * rows + (row - lo)] = acc[b]
+                    b += 1
+                }
+                row += 1
+            }
+            local
+        })
+        let w: u64 = 0
+        while w < parts.len() {
+            let part = parts[w]
+            let lo = w * entry.n_out / workers
+            let hi = (w + 1) * entry.n_out / workers
+            let rows = hi - lo
+            let b: u64 = 0
+            while b < batch {
+                let r: u64 = 0
+                while r < rows {
+                    out[b * entry.n_out + lo + r] = part[b * rows + r]
+                    r += 1
+                }
+                b += 1
+            }
+            w += 1
+        }
+        return out
+    }
+    let row: u64 = 0
+    while row < entry.n_out {
+        let acc: Vec<f32> = Vec.filled(batch, 0.0)
+        if entry.kind == GGML_TYPE_Q5_K {
+            packed_q5_batch_row(entry, row, qd, sd, qb, batch, mut acc)
+        } else {
+            packed_q6_batch_row(entry, row, qd, sd, qb, batch, mut acc)
+        }
+        let b: u64 = 0
+        while b < batch {
+            out[b * entry.n_out + row] = acc[b]
+            b += 1
+        }
+        row += 1
+    }
+    out
+}

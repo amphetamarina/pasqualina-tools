@@ -6,11 +6,13 @@ priv const ROPE_PAIR_STRIDE: u64 = 2
 priv const ROPE_SECOND_OFFSET: u64 = 1
 priv const MIN_PREFILL_CHUNK: u64 = 1
 priv const MAX_BATCH_TOKENS: u64 = 16
+priv const MAX_PACKED_BATCH_TOKENS: u64 = 64
 
 /// KV cache and token position state for one generation.
 pub struct Inference {
     pub cache_k: Vec<f32>,
     pub cache_v: Vec<f32>,
+    pub tokens: Vec<u64>,
     pub max_seq: u64,
     pub len: u64,
 }
@@ -19,11 +21,19 @@ pub fn Inference.new(model: Model, max_seq: u64) -> Inference {
     let cap = model.n_layers * model.n_kv_heads * max_seq * model.head_dim
     let cache_k: Vec<f32> = Vec.filled(cap, 0.0)
     let cache_v: Vec<f32> = Vec.filled(cap, 0.0)
-    Inference { cache_k, cache_v, max_seq, len: 0 }
+    let tokens: Vec<u64> = Vec.new()
+    Inference { cache_k, cache_v, tokens, max_seq, len: 0 }
 }
 
 pub fn Inference.reset(mut state: Inference) {
     state.len = 0
+    state.tokens.clear()
+}
+
+/// Rewinds the KV cache and prefix token list to `new_len` processed tokens.
+pub fn Inference.rewind(mut state: Inference, new_len: u64) {
+    state.len = new_len
+    state.tokens.truncate(new_len)
 }
 
 priv fn cache_index(model: Model, max_seq: u64, layer: u64, kv_head: u64, pos: u64, d: u64) -> u64 {
@@ -32,7 +42,7 @@ priv fn cache_index(model: Model, max_seq: u64, layer: u64, kv_head: u64, pos: u
 
 priv fn rms_norm_batch(model: Model, norm_t: TensorRef, input: [f32], batch: u64, n: u64) -> Vec<f32> {
     let out: Vec<f32> = Vec.filled(batch * n, 0.0)
-    let bytes = model.data
+    let bytes = model.data.view_of()
     let woff = norm_t.offset
     let eps = model.rms_eps
     let b: u64 = 0
@@ -74,10 +84,20 @@ priv fn apply_rope_vec(mut v: Vec<f32>, base: u64, dims: u64, pos: u64, theta_sc
 
 priv fn matvec_into(model: Model, t: TensorRef, x: [f32], batch: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     if batch == 1 {
-        matvec(model.data, t, x)
+        if model.packed.ready() {
+            if model.packed.find(t.offset) is .Some(entry) {
+                return packed_matvec(model.packed, entry, x)
+            }
+        }
+        matvec(model.data.view_of(), t, x)
     } else {
+        if model.packed.ready() {
+            if model.packed.find(t.offset) is .Some(entry) {
+                return packed_matvec_batch(model.packed, entry, x, batch)
+            }
+        }
         let out: Vec<f32> = Vec.filled(batch * t.n_out, 0.0)
-        matvec_batch(model.data, t, x, batch, mut out)
+        matvec_batch(model.data.view_of(), t, x, batch, mut out)
         out
     }
 }
@@ -101,7 +121,7 @@ pub fn Inference.forward_batch(mut state: Inference, model: Model, tokens: Vec<u
     let h: Vec<f32> = Vec.filled(batch * n_embd, 0.0)
     let b0: u64 = 0
     while b0 < batch {
-        let row = embedding_row(model.data, model.embed, tokens[b0])
+        let row = embedding_row(model.data.view_of(), model.embed, tokens[b0])
         for i in 0..n_embd {
             h[b0 * n_embd + i] = row[i]
         }
@@ -233,6 +253,9 @@ pub fn Inference.forward_batch(mut state: Inference, model: Model, tokens: Vec<u
         layer_i += 1
     }
 
+    for tok in tokens {
+        state.tokens.push(tok)
+    }
     state.len = start + batch
     if mode == 0 {
         return Vec.new()
@@ -240,22 +263,37 @@ pub fn Inference.forward_batch(mut state: Inference, model: Model, tokens: Vec<u
     if mode == 2 {
         let normed = rms_norm_batch(model, model.output_norm, h, batch, n_embd)
         let out: Vec<f32> = Vec.filled(batch * model.n_vocab, 0.0)
-        matvec_batch(model.data, model.output, normed, batch, mut out)
+        matvec_batch(model.data.view_of(), model.output, normed, batch, mut out)
         return out
     }
     // mode 1: last token logits only
     let last = batch - 1
     let last_h = h.slice(last * n_embd, (last + 1) * n_embd)
     let normed = rms_norm_batch(model, model.output_norm, last_h, 1, n_embd)
-    matvec(model.data, model.output, normed)
+    matvec(model.data.view_of(), model.output, normed)
 }
 
 /// Processes a prompt in chunks and returns the logits for the final prompt token.
 pub fn Inference.prefill(mut state: Inference, model: Model, prompt: Vec<u64>, chunk: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     let n = prompt.len()
-    let step = if chunk < MIN_PREFILL_CHUNK { MIN_PREFILL_CHUNK } else if chunk > MAX_BATCH_TOKENS { MAX_BATCH_TOKENS } else { chunk }
-    let at: u64 = 0
+    let max_step = if model.packed.ready() { MAX_PACKED_BATCH_TOKENS } else { MAX_BATCH_TOKENS }
+    let step = if chunk < MIN_PREFILL_CHUNK { MIN_PREFILL_CHUNK } else if chunk > max_step { max_step } else { chunk }
     let last_logits: Vec<f32> = Vec.new()
+    if n == 0 {
+        return last_logits
+    }
+    let max_common = n - 1
+    let cached = state.tokens.len()
+    let limit = if cached < max_common { cached } else { max_common }
+    let common: u64 = 0
+    while common < limit {
+        if state.tokens[common] != prompt[common] {
+            break
+        }
+        common += 1
+    }
+    state.rewind(common)
+    let at = common
     while at < n {
         let end = if at + step < n { at + step } else { n }
         let part = prompt.slice(at, end)

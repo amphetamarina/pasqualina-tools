@@ -1,0 +1,106 @@
+/// Persistent edit session with a mapped model and reusable KV and prompt-prefix cache.
+namespace pasqualina_tools
+
+pub const SESSION_MAX_SEQ: u64 = 1024
+
+pub linear struct EditSession {
+    pub model: Model
+    pub state: Inference
+}
+
+pub fn EditSession.new(move model: Model) -> EditSession {
+    let state = Inference.new(model, SESSION_MAX_SEQ)
+    EditSession { model, state }
+}
+
+pub fn EditSession.close(move session: EditSession) {
+    match move session {
+        EditSession { model, state: _ } => { let _ = Model.close(move model) },
+    }
+}
+
+priv fn session_dequote(g: Guarded, raw: str) -> str {
+    finish_guard(g, raw)
+}
+
+priv fn session_trimmed(s: str) -> str {
+    let out = ""
+    out.push(s.trim())
+    out
+}
+
+priv fn session_add_stats(mut total: GenStats, s: GenStats) {
+    total.prompt_tokens += s.prompt_tokens
+    total.generated += s.generated
+    total.forward_tokens += s.forward_tokens
+    total.draft_attempts += s.draft_attempts
+    total.draft_tokens += s.draft_tokens
+    total.accepted_drafts += s.accepted_drafts
+    total.pld_hits += s.pld_hits
+}
+
+/// Runs one edit against the persistent model and KV cache.
+pub fn EditSession.edit(mut session: EditSession, text: str, options: EditOptions) -> EditResult needs { std.tasks.Tasks } fails { ToolError } {
+    let start = std.perf.now_ns()
+    let guards = options.guards
+    let g = prepare_guard(text)
+    let model_input = if guards { g.model_input.clone() } else { session_trimmed(text) }
+    let prompt = build_prompt(model_input)
+    let ids = session.model.tokenizer.encode(prompt)
+    if ids.len() + 1 >= session.state.max_seq {
+        fail ToolError.new("input exceeds the session context window")
+    }
+    let room = session.state.max_seq - ids.len() - 1
+    let budget = if options.max_tokens < room { options.max_tokens } else { room }
+    if budget == 0 {
+        fail ToolError.new("no token budget left for output")
+    }
+    let base_src = if guards { g.src.clone() } else { session_trimmed(text) }
+    let output = ""
+    let total = GenStats {
+        prompt_tokens: 0,
+        generated: 0,
+        forward_tokens: 0,
+        draft_attempts: 0,
+        draft_tokens: 0,
+        accepted_drafts: 0,
+        pld_hits: 0,
+    }
+    let candidates_count = options.majority
+    if options.majority <= 1 {
+        let config = GenConfig {
+            max_tokens: budget,
+            temperature: options.temperature,
+            pld: options.pld && options.temperature <= 0.0 && !session.model.packed.ready(),
+            lookahead: options.lookahead,
+            ngram: options.ngram,
+            seed: options.seed,
+        }
+        let res = generate_edit_with_state(session.model, mut session.state, ids, config)
+        session_add_stats(mut total, res.stats)
+        output = if guards { session_dequote(g, res.text) } else { session_trimmed(res.text) }
+    } else {
+        let candidates = Vec.with_capacity(options.majority)
+        let temp = if options.temperature > 0.0 { options.temperature } else { DOCUMENT_TEMPERATURE }
+        let ci: u64 = 0
+        while ci < options.majority {
+            let config = GenConfig {
+                max_tokens: budget,
+                temperature: temp,
+                pld: false,
+                lookahead: options.lookahead,
+                ngram: options.ngram,
+                seed: options.seed.wrapping_add(ci.wrapping_mul(SEED_STRIDE) + 1),
+            }
+            let res = generate_edit_with_state(session.model, mut session.state, ids, config)
+            session_add_stats(mut total, res.stats)
+            let cand = if guards { session_dequote(g, res.text) } else { session_trimmed(res.text) }
+            candidates.push(cand)
+            ci += 1
+        }
+        output = majority_vote_edits(base_src, candidates, 0)
+        candidates_count = options.majority
+    }
+    let elapsed_ms = (std.perf.now_ns() - start) / NANOS_PER_MILLI
+    EditResult { output, stats: total, elapsed_ms, candidates: candidates_count }
+}

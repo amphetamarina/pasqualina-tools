@@ -9,10 +9,12 @@ pub const DEFAULT_SEED: u64 = 1
 pub const DEFAULT_PLD: bool = true
 pub const DOCUMENT_MAJORITY: u64 = 5
 pub const DOCUMENT_TEMPERATURE: f32 = 0.35
+pub const SEED_STRIDE: u64 = 104729
+pub const NANOS_PER_MILLI: u64 = 1_000_000
 
 priv const GREEDY_TEMPERATURE: f32 = 0.0
 priv const MAX_PLD_LOOKAHEAD: u64 = 16
-priv const PREFILL_CHUNK: u64 = 8
+priv const PREFILL_CHUNK: u64 = 64
 priv const SEQUENCE_HEADROOM: u64 = 8
 priv const RNG_NONZERO_SEED: u64 = 0x9E3779B97F4A7C15
 priv const RNG_OUTPUT_SHIFT: u32 = 40
@@ -144,6 +146,11 @@ pub fn generate_edit(model: Model, prompt: Vec<u64>, config: GenConfig) -> GenRe
         model.context_length
     }
     let state = Inference.new(model, max_seq)
+    generate_edit_with_state(model, mut state, prompt, config)
+}
+
+pub fn generate_edit_with_state(model: Model, mut state: Inference, prompt: Vec<u64>, config: GenConfig) -> GenResult needs { std.tasks.Tasks } {
+    let max_seq = state.max_seq
     let logits = state.prefill(model, prompt, PREFILL_CHUNK)
     let history = prompt.clone()
     let ids = Vec.new()
@@ -154,14 +161,16 @@ pub fn generate_edit(model: Model, prompt: Vec<u64>, config: GenConfig) -> GenRe
     let draft_tokens: u64 = 0
     let accepted_drafts: u64 = 0
     let pld_hits: u64 = 0
+    let pld_active = config.pld
+    let pld_early_failures: u64 = 0
+    let lookahead_cur = if config.lookahead > MAX_PLD_LOOKAHEAD { MAX_PLD_LOOKAHEAD } else { config.lookahead }
     let done = false
 
     while !done && ids.len() < config.max_tokens {
         let greedy = argmax(logits)
         let used_draft = false
-        if config.pld && config.temperature <= 0.0 && config.ngram > 0 && config.lookahead > 0 {
-            let la = if config.lookahead > MAX_PLD_LOOKAHEAD { MAX_PLD_LOOKAHEAD } else { config.lookahead }
-            let draft = find_draft(history, config.ngram, la)
+        if pld_active && config.temperature <= 0.0 && config.ngram > 0 && lookahead_cur > 0 {
+            let draft = find_draft(history, config.ngram, lookahead_cur)
             if draft.len() > 0 && draft[0] == greedy {
                 let space = if state.len < max_seq { max_seq - state.len } else { 0 }
                 if space > 0 {
@@ -214,8 +223,20 @@ pub fn generate_edit(model: Model, prompt: Vec<u64>, config: GenConfig) -> GenRe
                             break
                         }
                         if have_corr {
+                            // Shrink the lookahead after an early rejection and disable PLD
+                            // after repeated early failures so short edits avoid draft work.
+                            if accept <= 1 {
+                                pld_early_failures += 1
+                                if pld_early_failures >= 2 {
+                                    pld_active = false
+                                }
+                            } else {
+                                pld_early_failures = 0
+                            }
+                            let next_la = if accept < 2 { 2 } else if accept + 1 < lookahead_cur { accept + 1 } else { lookahead_cur }
+                            lookahead_cur = next_la
                             // Rewind cache to the accepted prefix, emit correction, then process it.
-                            state.len = old_len + accept
+                            state.rewind(old_len + accept)
                             history.truncate(old_len + accept)
                             ids.push(corr)
                             history.push(corr)
@@ -235,6 +256,8 @@ pub fn generate_edit(model: Model, prompt: Vec<u64>, config: GenConfig) -> GenRe
                             }
                         } else {
                             accepted_drafts += accept - 1
+                            lookahead_cur = if lookahead_cur + 2 < config.lookahead { lookahead_cur + 2 } else { config.lookahead }
+                            pld_early_failures = 0
                             logits = batch_logits.slice((m - 1) * model.n_vocab, m * model.n_vocab)
                         }
                         used_draft = true
